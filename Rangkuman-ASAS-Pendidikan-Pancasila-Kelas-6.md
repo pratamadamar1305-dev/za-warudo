@@ -2,6 +2,24 @@
 
 Rangkuman ini dibuat dari foto kisi-kisi ASAS semester 1 dan foto sampul Bab 1–4 yang dikirim. Isinya disusun dengan bahasa sederhana dan difokuskan pada indikator soal di kisi-kisi.
 
+## Dasar penting — Lima sila dan contoh pengamalannya
+
+| Sila | Bunyi sila | Contoh sederhana |
+|---|---|---|
+| 1 | Ketuhanan Yang Maha Esa | Berdoa dan beribadah sesuai agama; menghormati teman yang berbeda agama. |
+| 2 | Kemanusiaan yang Adil dan Beradab | Menolong teman, tidak mengejek atau membully, dan memperlakukan orang dengan baik. |
+| 3 | Persatuan Indonesia | Menjaga kerukunan, berteman tanpa membeda-bedakan, dan gotong royong demi kebersamaan. |
+| 4 | Kerakyatan yang Dipimpin oleh Hikmat Kebijaksanaan dalam Permusyawaratan/Perwakilan | Bermusyawarah, mendengarkan pendapat, tidak memaksakan kehendak, dan menerima keputusan bersama. |
+| 5 | Keadilan Sosial bagi Seluruh Rakyat Indonesia | Membagi tugas dengan adil, mengantre dengan tertib, dan menghormati hak orang lain. |
+
+### Cara mencocokkan contoh di soal dengan sila
+- **Berdoa atau menghormati ibadah** → biasanya sila **ke-1**.
+- **Menolong orang yang kesulitan atau memperlakukan teman dengan baik** → biasanya sila **ke-2**.
+- **Gotong royong, menjaga kerukunan, atau bekerja sama meski berbeda** → biasanya sila **ke-3**.
+- **Membahas pilihan bersama dan menerima hasil musyawarah** → sila **ke-4**.
+- **Pembagian tugas yang adil atau hak yang seimbang** → biasanya sila **ke-5**.
+- Satu cerita bisa menunjukkan **lebih dari satu sila**. Contohnya, gotong royong membersihkan kelas bersama teman berbeda agama menunjukkan persatuan (sila ke-3); jika tugasnya dibagi adil, bagian itu juga mencerminkan sila ke-5. Pilih sila sesuai tindakan yang ditanyakan, jangan hanya menebak dari satu kata.
+
 ## Bab 1 — Belajar Pancasila dengan Menyenangkan
 
 ### Inti materi
