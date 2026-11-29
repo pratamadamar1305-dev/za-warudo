@@ -13,6 +13,8 @@ getfenv().PP_SCRAMBLE_RE_NUM = function(...) return ... end
 local BarberEmpire = {
 	enabled = true,
 	autoCut = false,
+	autoCutMode = "Perfect",
+	cutDelay = 0.2,
 	autoServe = false,
 	autoCollect = false,
 	autoPostVideo = false,
@@ -253,6 +255,30 @@ local function createRayfieldUI()
 		end
 	})
 
+	mainTab:CreateDropdown({
+		Name = "Auto Cut Mode",
+		Options = { "Perfect", "Fast" },
+		CurrentOption = { BarberEmpire.autoCutMode },
+		MultipleOptions = false,
+		Flag = "AutoCutMode",
+		Callback = function(option)
+			BarberEmpire.autoCutMode = type(option) == "table" and option[1] or option
+			BarberEmpire.cutDelay = BarberEmpire.autoCutMode == "Fast" and 0.05 or 0.2
+		end
+	})
+
+	mainTab:CreateSlider({
+		Name = "Cut Delay",
+		Range = { 0.05, 1.0 },
+		Increment = 0.05,
+		Suffix = "s",
+		CurrentValue = BarberEmpire.cutDelay,
+		Flag = "CutDelay",
+		Callback = function(value)
+			BarberEmpire.cutDelay = value
+		end
+	})
+
 	mainTab:CreateToggle({
 		Name = "Auto Serve & Clean",
 		CurrentValue = BarberEmpire.autoServe,
@@ -359,6 +385,7 @@ end
 local function initializeScript()
 	createRayfieldUI()
 
+	local lastCutTick = 0
 	local lastFastTick = 0
 	local lastSlowTick = 0
 
@@ -368,12 +395,14 @@ local function initializeScript()
 		updateMovement()
 
 		local now = os.clock()
+		if BarberEmpire.autoCut and now - lastCutTick >= BarberEmpire.cutDelay then
+			lastCutTick = now
+			performAutoCut()
+		end
+
 		if now - lastFastTick >= LOOP_INTERVAL then
 			lastFastTick = now
 
-			if BarberEmpire.autoCut then
-				performAutoCut()
-			end
 			if BarberEmpire.autoServe then
 				performAutoServe()
 			end
