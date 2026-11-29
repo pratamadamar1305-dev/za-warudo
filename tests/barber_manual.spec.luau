@@ -210,6 +210,7 @@ local function fixture()
 	f.data = { alive = true, character = {}, hud = {}, hudOpen = false, rows = {}, head = {} }
 	f.controller = newManualGuideController({
 		now = function() return f.time end,
+		waiting = function() return f.waitReason end,
 		read = function()
 			f.reads = f.reads + 1
 			if f.onRead then f.onRead() end
@@ -287,6 +288,21 @@ end)
 test("through/thru guard ranges are not single-guard instructions", function()
 	eq(textPlan("Sides Clippers guard 1 through 3").state, "CAUTION")
 	eq(textPlan("Sides Clippers guard 1 thru 3").state, "CAUTION")
+end)
+test("pending Auto operation arms Manual without reading a racing haircut", function()
+	local f = fixture(); f.waitReason = "native operation still running"; f.controller:setEnabled(true); f.tick()
+	eq(f.controller.enabled, true); eq(f.controller.plan.state, "WAIT_AUTO_OPERATION"); eq(f.controller.plan.detail, f.waitReason)
+	eq(f.reads, 0); eq(f.shows, 0); eq(f.clears, 1)
+end)
+test("armed Manual begins automatically after the prior operation settles", function()
+	local f = fixture(); f.waitReason = "waiting"; f.controller:setEnabled(true); f.tick()
+	f.waitReason = nil; f.data.hudOpen = true; f.data.rows = ManualGuide.parseText("Top scissors"); f.tick()
+	eq(f.controller.enabled, true); eq(f.controller.plan.state, "TARGET_UNAVAILABLE"); eq(f.reads, 1); eq(f.shows, 1)
+end)
+test("waiting clears old markers and OFF cannot later re-arm the guide", function()
+	local f = fixture(); f.controller:setEnabled(true); f.tick(); eq(f.shows, 1)
+	f.waitReason = "waiting"; f.tick(); eq(f.controller.plan.state, "WAIT_AUTO_OPERATION"); eq(f.clears, 1); eq(#f.controller.plan.steps, 0)
+	f.controller:setEnabled(false); f.waitReason = nil; f.tick(10); eq(f.controller.enabled, false); eq(f.reads, 1); eq(f.shows, 1)
 end)
 print(string.format("Manual tests: %d passed, %d failed", passed, failed))
 assert(failed == 0, tostring(failed) .. " manual test(s) failed")
