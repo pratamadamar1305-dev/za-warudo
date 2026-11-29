@@ -118,6 +118,22 @@ local function performAutoCut()
 	if not character then return end
 
 	local equippedTool = character:FindFirstChildOfClass("Tool")
+	if not equippedTool then
+		local backpack = localPlayer:FindFirstChildOfClass("Backpack")
+		if backpack then
+			for _, item in ipairs(backpack:GetChildren()) do
+				if item:IsA("Tool") and matchesKeyword(item.Name, CUT_KEYWORDS) then
+					local humanoid = character:FindFirstChildOfClass("Humanoid")
+					if humanoid then
+						humanoid:EquipTool(item)
+						equippedTool = item
+					end
+					break
+				end
+			end
+		end
+	end
+
 	if equippedTool then
 		equippedTool:Activate()
 	end
