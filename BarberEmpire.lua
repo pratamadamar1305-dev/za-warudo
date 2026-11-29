@@ -30,7 +30,7 @@ local BarberEmpire = {
 local LOOP_INTERVAL = 0.2
 local SLOW_LOOP_INTERVAL = 2.0
 local RAYFIELD_URL = "https://sirius.menu/rayfield"
-local CUT_KEYWORDS = { "cut", "trim", "shave", "clip", "scissor", "barber", "hair", "style", "finish" }
+local CUT_KEYWORDS = { "cut", "trim", "shave", "clip", "scissor", "barber", "hair", "style", "finish", "complete", "done", "strand", "beard" }
 local SERVE_KEYWORDS = { "serve", "seat", "chair", "clean", "sweep", "restock", "refill", "customer" }
 local COLLECT_KEYWORDS = { "cash", "tip", "money", "coin", "drop" }
 local VIDEO_KEYWORDS = { "video", "cliptok", "post", "upload", "record" }
@@ -118,18 +118,44 @@ local function performAutoCut()
 	if not character then return end
 
 	local equippedTool = character:FindFirstChildOfClass("Tool")
+	if not equippedTool then
+		local backpack = localPlayer:FindFirstChildOfClass("Backpack")
+		if backpack then
+			for _, item in ipairs(backpack:GetChildren()) do
+				if item:IsA("Tool") and matchesKeyword(item.Name, CUT_KEYWORDS) then
+					local humanoid = character:FindFirstChildOfClass("Humanoid")
+					if humanoid then
+						humanoid:EquipTool(item)
+						equippedTool = item
+					end
+					break
+				end
+			end
+		end
+	end
+
 	if equippedTool then
 		equippedTool:Activate()
 	end
 
-	triggerMatchingPrompts(CUT_KEYWORDS, 12)
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	local toolHandle = equippedTool and equippedTool:FindFirstChild("Handle")
 
-	-- Trigger any ClickDetectors on hair/cut/trim parts in Workspace.
+	triggerMatchingPrompts(CUT_KEYWORDS, 14)
+
+	-- Interact with 3D hair blocks/strands and ClickDetectors in Workspace.
 	for _, descendant in ipairs(workspaceService:GetDescendants()) do
 		if descendant:IsA("ClickDetector") then
 			local parent = descendant.Parent
 			if parent and matchesKeyword(parent.Name, CUT_KEYWORDS) then
 				fireclickdetector(descendant)
+			end
+		elseif toolHandle and hrp and descendant:IsA("BasePart") and matchesKeyword(descendant.Name, CUT_KEYWORDS) then
+			if (descendant.Position - hrp.Position).Magnitude <= 18 then
+				pcall(function()
+					firetouchinterest(toolHandle, descendant, 0)
+					firetouchinterest(toolHandle, descendant, 1)
+				end)
 			end
 		end
 	end
