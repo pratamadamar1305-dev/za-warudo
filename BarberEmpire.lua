@@ -110,7 +110,7 @@ local function triggerMatchingPrompts(keywords, extraRange)
 	end
 end
 
----Attempt to cut hair using equipped tools, nearby prompts, and cut remotes.
+---Attempt to cut hair to match the reference using tools, prompts, click detectors, GUI buttons, and remotes.
 local function performAutoCut()
 	local character = localPlayer.Character
 	if not character then return end
@@ -121,6 +121,33 @@ local function performAutoCut()
 	end
 
 	triggerMatchingPrompts(CUT_KEYWORDS, 12)
+
+	-- Trigger any ClickDetectors on hair/cut/trim parts in Workspace.
+	for _, descendant in ipairs(workspaceService:GetDescendants()) do
+		if descendant:IsA("ClickDetector") then
+			local parent = descendant.Parent
+			if parent and matchesKeyword(parent.Name, CUT_KEYWORDS) then
+				fireclickdetector(descendant)
+			end
+		end
+	end
+
+	-- Trigger visible cut/finish/confirm buttons in PlayerGui if the cutting UI is open.
+	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	if playerGui then
+		for _, descendant in ipairs(playerGui:GetDescendants()) do
+			if (descendant:IsA("TextButton") or descendant:IsA("ImageButton")) and descendant.Visible then
+				local btnText = descendant.Name .. " " .. (descendant:IsA("TextButton") and descendant.Text or "")
+				if matchesKeyword(btnText, CUT_KEYWORDS) then
+					pcall(function()
+						firesignal(descendant.MouseButton1Click)
+						firesignal(descendant.Activated)
+					end)
+				end
+			end
+		end
+	end
+
 	fireMatchingRemotes(CUT_KEYWORDS)
 end
 
