@@ -13,6 +13,8 @@ getfenv().PP_SCRAMBLE_RE_NUM = function(...) return ... end
 local BarberEmpire = {
 	enabled = true,
 	autoCut = false,
+	autoCutMode = "Perfect",
+	cutDelay = 0.2,
 	autoServe = false,
 	autoCollect = false,
 	autoPostVideo = false,
@@ -137,6 +139,9 @@ local function performAutoCut()
 	if playerGui then
 		for _, descendant in ipairs(playerGui:GetDescendants()) do
 			if (descendant:IsA("TextButton") or descendant:IsA("ImageButton")) and descendant.Visible then
+				local screenGui = descendant:FindFirstAncestorOfClass("ScreenGui")
+				if screenGui and screenGui.Name == "Rayfield" then continue end
+
 				local btnText = descendant.Name .. " " .. (descendant:IsA("TextButton") and descendant.Text or "")
 				if matchesKeyword(btnText, CUT_KEYWORDS) then
 					pcall(function()
@@ -218,7 +223,15 @@ end
 
 ---Build and configure the Rayfield user interface.
 local function createRayfieldUI()
-	local rayfield = loadstring(game:HttpGet(RAYFIELD_URL))()
+	local response = request({
+		Url = RAYFIELD_URL,
+		Method = "GET"
+	})
+	if not response or not response.Success or not response.Body then
+		return error("Failed to fetch Rayfield UI.")
+	end
+
+	local rayfield = loadstring(response.Body)()
 
 	rayfieldWindow = rayfield:CreateWindow({
 		Name = "Barber Empire",
@@ -239,6 +252,30 @@ local function createRayfieldUI()
 		Flag = "AutoCut",
 		Callback = function(value)
 			BarberEmpire.autoCut = value
+		end
+	})
+
+	mainTab:CreateDropdown({
+		Name = "Auto Cut Mode",
+		Options = { "Perfect", "Fast" },
+		CurrentOption = { BarberEmpire.autoCutMode },
+		MultipleOptions = false,
+		Flag = "AutoCutMode",
+		Callback = function(option)
+			BarberEmpire.autoCutMode = type(option) == "table" and option[1] or option
+			BarberEmpire.cutDelay = BarberEmpire.autoCutMode == "Fast" and 0.05 or 0.2
+		end
+	})
+
+	mainTab:CreateSlider({
+		Name = "Cut Delay",
+		Range = { 0.05, 1.0 },
+		Increment = 0.05,
+		Suffix = "s",
+		CurrentValue = BarberEmpire.cutDelay,
+		Flag = "CutDelay",
+		Callback = function(value)
+			BarberEmpire.cutDelay = value
 		end
 	})
 
@@ -348,6 +385,7 @@ end
 local function initializeScript()
 	createRayfieldUI()
 
+	local lastCutTick = 0
 	local lastFastTick = 0
 	local lastSlowTick = 0
 
@@ -357,12 +395,14 @@ local function initializeScript()
 		updateMovement()
 
 		local now = os.clock()
+		if BarberEmpire.autoCut and now - lastCutTick >= BarberEmpire.cutDelay then
+			lastCutTick = now
+			performAutoCut()
+		end
+
 		if now - lastFastTick >= LOOP_INTERVAL then
 			lastFastTick = now
 
-			if BarberEmpire.autoCut then
-				performAutoCut()
-			end
 			if BarberEmpire.autoServe then
 				performAutoServe()
 			end
@@ -397,14 +437,20 @@ local function initializeScript()
 	end)
 
 	noclipConnection = runService.Stepped:Connect(function()
-		if not BarberEmpire.enabled or not BarberEmpire.noclip then return end
+		if not BarberEmpire.enabled then return end
 
 		local character = localPlayer.Character
 		if not character then return end
 
 		for _, part in ipairs(character:GetDescendants()) do
-			if part:IsA("BasePart") and part.CanCollide then
-				part.CanCollide = false
+			if part:IsA("BasePart") then
+				if BarberEmpire.noclip then
+					if part.CanCollide then
+						part.CanCollide = false
+					end
+				elseif part.Name == "HumanoidRootPart" or part.Name == "Torso" or part.Name == "UpperTorso" or part.Name == "LowerTorso" then
+					part.CanCollide = true
+				end
 			end
 		end
 	end)
