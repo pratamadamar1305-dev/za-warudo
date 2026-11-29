@@ -137,6 +137,9 @@ local function performAutoCut()
 	if playerGui then
 		for _, descendant in ipairs(playerGui:GetDescendants()) do
 			if (descendant:IsA("TextButton") or descendant:IsA("ImageButton")) and descendant.Visible then
+				local screenGui = descendant:FindFirstAncestorOfClass("ScreenGui")
+				if screenGui and screenGui.Name == "Rayfield" then continue end
+
 				local btnText = descendant.Name .. " " .. (descendant:IsA("TextButton") and descendant.Text or "")
 				if matchesKeyword(btnText, CUT_KEYWORDS) then
 					pcall(function()
@@ -218,7 +221,15 @@ end
 
 ---Build and configure the Rayfield user interface.
 local function createRayfieldUI()
-	local rayfield = loadstring(game:HttpGet(RAYFIELD_URL))()
+	local response = request({
+		Url = RAYFIELD_URL,
+		Method = "GET"
+	})
+	if not response or not response.Success or not response.Body then
+		return error("Failed to fetch Rayfield UI.")
+	end
+
+	local rayfield = loadstring(response.Body)()
 
 	rayfieldWindow = rayfield:CreateWindow({
 		Name = "Barber Empire",
@@ -397,14 +408,20 @@ local function initializeScript()
 	end)
 
 	noclipConnection = runService.Stepped:Connect(function()
-		if not BarberEmpire.enabled or not BarberEmpire.noclip then return end
+		if not BarberEmpire.enabled then return end
 
 		local character = localPlayer.Character
 		if not character then return end
 
 		for _, part in ipairs(character:GetDescendants()) do
-			if part:IsA("BasePart") and part.CanCollide then
-				part.CanCollide = false
+			if part:IsA("BasePart") then
+				if BarberEmpire.noclip then
+					if part.CanCollide then
+						part.CanCollide = false
+					end
+				elseif part.Name == "HumanoidRootPart" or part.Name == "Torso" or part.Name == "UpperTorso" or part.Name == "LowerTorso" then
+					part.CanCollide = true
+				end
 			end
 		end
 	end)
