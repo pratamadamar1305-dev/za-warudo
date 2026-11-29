@@ -717,16 +717,17 @@ test("idle Auto Cut turns OFF when Manual is enabled", function()
 	eq(f.script.setManualGuide(true), true); eq(f.script.autoCut, false); eq(f.elements.AutoCut.CurrentValue, false)
 	f.tick(3); eq(#f.remoteCalls, 0)
 end)
-test("cannot switch a live or paused managed cut into Manual", function()
+test("Manual selection pauses an active or paused cut without rejecting read-only handoff", function()
 	local f = fixture(); f.start(); f.toCutting()
-	eq(f.script.setManualGuide(true), false); eq(f.script.manualGuide, false); eq(f.elements.ManualGuide.CurrentValue, false)
-	eq(f.script.autoCut, true); eq(f.script.manualController.plan.state, "WAIT_AUTO_CUT")
-	f.script.setAutoCut(false); eq(f.script.setManualGuide(true), false); eq(#f.remoteCalls, 0)
+	eq(f.script.setManualGuide(true), true); eq(f.script.manualGuide, true); eq(f.elements.ManualGuide.CurrentValue, true)
+	eq(f.script.autoCut, false); f.tick(10); eq(f.nativeCount("DONE"), 0); eq(f.nativeCount("SOLVE"), 1)
+	f.script.setManualGuide(false); f.script.setAutoCut(false); eq(f.script.setManualGuide(true), true); eq(#f.remoteCalls, 0)
 end)
-test("timed-out ambiguous Auto Cut must be resolved before Manual", function()
+test("Auto timeout remains blocked but Manual can be selected without resetting Auto", function()
 	local f = fixture({ hangRequire = true }); f.start(); f.script.setAutoCut(true); f.tick(); f.tick(); f.tick(9)
-	eq(f.script.controller.phase, "BLOCKED"); eq(f.script.setManualGuide(true), false)
-	f.script.setAutoCut(false); f.script.retry(); eq(f.script.setManualGuide(true), true)
+	eq(f.script.controller.phase, "BLOCKED"); eq(f.script.setManualGuide(true), true)
+	eq(f.script.autoCut, false); f.tick(); eq(f.script.controller.phase, "BLOCKED"); eq(f.script.manualGuide, true)
+	eq(f.nativeCount("NEXT"), 0); eq(f.nativeCount("DONE"), 0)
 end)
 test("Manual can be selected after observed completion before Next is dispatched", function()
 	local f = fixture(); f.start(); f.toCutting(); f.tick(3); f.tick(); f.tick()
@@ -1124,10 +1125,11 @@ test("actual result Next button is preferred and invoked only once after post co
 	f.tick(1.3); f.tick(); f.tick(0.3); f.tick()
 	eq(f.nativeCount("NEXT"), 1); eq(f.nativeCount("POST"), 1); eq(f.nativeCount("SOLVE"), 2); eq(#f.remoteCalls, 0)
 end)
-test("client Next bridge never runs while Finish state is explicitly open", function()
+test("client Next bridge waits, rather than errors, while Finish state is explicitly open", function()
 	local f = fixture(); f.start(); f.toCutting(); f.tick(3); f.tick(); f.tick()
 	f.finishOpen = true; f.tick(1.3); f.tick()
-	eq(f.script.controller.phase, "BLOCKED"); eq(f.nativeCount("NEXT"), 0)
+	eq(f.script.controller.phase, "WAIT_FINISH"); eq(f.nativeCount("NEXT"), 0)
+	f.finishOpen = false; f.tick(); eq(f.nativeCount("NEXT"), 1)
 end)
 test("a changed Cut counter before Done invalidates the old solver session", function()
 	local f = fixture(); f.start(); f.toCutting(); f.clients.Value = 1; f.tick(3)
@@ -1139,10 +1141,12 @@ test("replaced Done UI cannot receive an action from the old session", function(
 	f.cutUi = { done = newFrame }; f.tick(3)
 	eq(f.script.controller.phase, "BLOCKED"); eq(f.nativeCount("DONE"), 0)
 end)
-test("paused Auto cannot resume into a cut that closed and reopened while OFF", function()
+test("a cut closed while OFF requires a fresh solver before any new Done", function()
 	local f = fixture(); f.start(); f.toCutting(); f.script.setAutoCut(false)
 	f.cutActive = false; f.tick(); f.cutActive = true; f.clients.Value = 1; f.script.setAutoCut(true); f.tick(3)
-	eq(f.script.controller.phase, "BLOCKED"); eq(f.nativeCount("DONE"), 0)
+	eq(f.script.controller.phase, "WAIT_SOLVER"); eq(f.nativeCount("DONE"), 0)
+	f.tick(0.3); f.tick(); eq(f.nativeCount("SOLVE"), 2); eq(f.nativeCount("DONE"), 0)
+	f.tick(3); eq(f.nativeCount("DONE"), 1)
 end)
 test("rescan refuses to discard a still-open Finish or ClipTok result", function()
 	local f = fixture(); f.start(); f.toCutting(); f.tick(3); f.tick(); f.tick(); f.script.setAutoCut(false)
@@ -1481,6 +1485,132 @@ test("unreadable GUI selection cannot authorize Return but does not stop solving
 	f.start(); f.toCutting(); f.tick(3); f.tick()
 	eq(f.nativeCount("SOLVE"), 1); eq(f.nativeCount("DONE"), 0); eq(#f.keys, 0); eq(f.script.controller.phase, "WAIT_DONE")
 	setmetatable(f.guiService, nil); f.tick(); f.tick(); eq(f.nativeCount("DONE"), 1); eq(#f.keys, 2)
+end)
+-- Regression derived from the user's v3.3.0 diagnostics (solver -> Done ->
+-- Finish -> idle while OFF). Hair geometry/ratings are deliberately not mocked
+-- as proof of successful gameplay.
+local function reportedPauseFixture()
+	local f = fixture({ noFireSignal = true, yieldDone = true })
+	f.start(); f.toCutting(); f.tick(3); f.tick(); eq(f.script.controller.phase, "WAIT_FINISH")
+	f.tick(4.8); local ok, err = coroutine.resume(f.doneThread); assert(ok, err)
+	-- The supplied report observed Finish close but no open ClipTok at this time.
+	f.videoOpen, f.videoUi.ready, f.videoUi.posted = false, false, false; f.tick(0.2)
+	f.script.setAutoCut(false); return f
+end
+test("user report: OFF after Finish and then ON opens the next cut without Rescan", function()
+	local f = reportedPauseFixture(); local actions = #f.nativeCalls
+	f.tick(); f.tick(1.3); eq(f.script.controller.session, nil); eq(f.script.controller.phase, "READY")
+	eq(#f.nativeCalls, actions); eq(f.script.controller.metrics.completed, 0)
+	f.script.setAutoCut(true); for _ = 1, 7 do f.tick() end
+	eq(f.nativeCount("NEXT"), 1); eq(f.nativeCount("SOLVE"), 2); eq(f.nativeCount("DONE"), 1); eq(#f.remoteCalls, 0)
+end)
+test("user report: Manual enables after OFF without being rejected by stale Auto state", function()
+	local f = reportedPauseFixture(); f.tick(1.3)
+	eq(f.script.setManualGuide(true), true); eq(f.script.manualGuide, true); eq(f.elements.ManualGuide.CurrentValue, true)
+	f.tick(0.3); eq(f.script.manualController.plan.state, "WAIT_CUSTOMER")
+	local before = #f.nativeCalls; f.tick(30); eq(#f.nativeCalls, before); eq(f.script.autoCut, false)
+end)
+test("selecting Manual during an active solved cut pauses Auto and hands off read-only", function()
+	local f = fixture(); f.start(); f.toCutting(); local before = #f.nativeCalls
+	eq(f.script.setManualGuide(true), true); eq(f.script.autoCut, false); eq(f.script.manualGuide, true)
+	f.makeCustomer(); f.makeOrder("Top scissors"); f.tick(0.3)
+	assert(f.script.manualController.plan.state ~= "WAIT_AUTO_CUT"); f.tick(10); eq(#f.nativeCalls, before)
+	eq(f.elements.AutoCut.CurrentValue, false); eq(f.elements.ManualGuide.CurrentValue, true)
+end)
+test("Manual stays armed during the yielding original Done and starts after it settles", function()
+	local f = fixture({ noFireSignal = true, yieldDone = true }); f.start(); f.toCutting(); f.tick(3); f.tick()
+	eq(f.script.setManualGuide(true), true); f.tick(0.3); eq(f.script.manualController.plan.state, "WAIT_AUTO_OPERATION")
+	eq(f.script.autoCut, false); eq(coroutine.status(f.doneThread), "suspended")
+	local ok, err = coroutine.resume(f.doneThread); assert(ok, err); f.tick(0.3)
+	assert(f.script.manualController.plan.state ~= "WAIT_AUTO_OPERATION"); eq(f.script.manualGuide, true)
+	eq(f.nativeCount("DONE"), 1); eq(f.nativeCount("POST"), 0); eq(f.nativeCount("NEXT"), 0)
+end)
+test("a genuine Auto failure stays blocked but no longer disables read-only Manual", function()
+	local f = fixture({ solverFalse = true }); f.start(); f.cutActive, f.hud.Enabled = true, true; f.script.setAutoCut(true)
+	for _ = 1, 7 do f.tick() end; eq(f.script.controller.phase, "BLOCKED")
+	eq(f.script.setManualGuide(true), true); eq(f.script.autoCut, false); eq(f.script.manualGuide, true)
+	f.tick(10); eq(f.script.controller.phase, "BLOCKED"); eq(f.nativeCount("DONE"), 0); eq(f.nativeCount("SOLVE"), 1)
+end)
+test("Manual finishing and closing the posted result while OFF does not poison the next cut", function()
+	local f = fixture(); f.start(); f.toCutting(); awaitResults(f); eq(f.script.controller.phase, "WAIT_NEXT")
+	f.script.setAutoCut(false); f.videoOpen, f.cutActive, f.hud.Enabled = false, true, true; f.tick()
+	f.script.setAutoCut(true); for _ = 1, 6 do f.tick() end
+	eq(f.nativeCount("NEXT"), 0); eq(f.nativeCount("DONE"), 1); eq(f.nativeCount("SOLVE"), 2)
+	assert(f.script.controller.phase ~= "BLOCKED")
+end)
+local function legacyPauseFixture(detail)
+	local f = fixture()
+	f.clients.Value = 1
+	f.shared.BarberEmpire = { version = "3.3.0", controller = {
+		engine = "native-client", phase = "BLOCKED", blocked = true, busy = false,
+		detail = detail or "Sesi berubah/selesai saat Auto Cut OFF. Tidak melanjutkan Done ke pelanggan lain; pastikan kosong lalu Rescan.",
+		session = { id = 1, since = -10, solveIssued = true, solved = true, solvedAt = -5, doneIssued = true, doneAt = -1,
+			baselineCuts = 0, doneButton = f.doneButton }, character = f.character, cutSerial = 1,
+		metrics = { started = 1, solved = 1, submitted = 1, completed = 0, posted = 0, errors = 1 }
+	} }
+	return f
+end
+test("installing the fix migrates the exact reported 3.3.0 pause block without replaying Done", function()
+	local f = legacyPauseFixture(); f.start(); assert(f.script.controller.phase ~= "BLOCKED")
+	f.script.setAutoCut(true); for _ = 1, 10 do f.tick(0.3) end
+	eq(f.nativeCount("NEXT"), 1); eq(f.nativeCount("SOLVE"), 1); eq(f.nativeCount("DONE"), 0)
+	eq(f.script.controller.metrics.submitted, 1); eq(f.script.controller.metrics.completed, 0)
+end)
+test("legacy pause migration retains the Done latch through a still-open Finish", function()
+	local f = legacyPauseFixture(); f.finishOpen, f.cutActive, f.hud.Enabled = true, true, true
+	f.start(); f.script.setAutoCut(true); for _ = 1, 10 do f.tick(0.3) end
+	eq(f.script.controller.phase, "WAIT_FINISH"); eq(f.nativeCount("SOLVE"), 0); eq(f.nativeCount("DONE"), 0); eq(f.nativeCount("NEXT"), 0)
+	f.finishOpen, f.cutActive, f.hud.Enabled = false, false, false; f.tick(); f.tick(1.3)
+	eq(f.nativeCount("NEXT"), 1); eq(f.nativeCount("DONE"), 0)
+end)
+test("legacy recovery is not a blanket reset for other BLOCKED errors", function()
+	local f = legacyPauseFixture("SOLVE timeout; actual operation outcome unknown"); f.start(); eq(f.script.controller.phase, "BLOCKED")
+	f.script.setAutoCut(true); f.tick(20); eq(f.script.controller.phase, "BLOCKED"); eq(#f.nativeCalls, 0)
+	eq(f.script.setManualGuide(true), true); eq(f.script.autoCut, false); eq(f.script.manualGuide, true)
+end)
+test("Manual waits for an in-flight solver then starts without another toggle", function()
+	local f = fixture({ hangSolver = true }); f.start(); f.cutActive, f.hud.Enabled = true, true; f.script.setAutoCut(true)
+	for _ = 1, 6 do f.tick() end; eq(f.nativeCount("SOLVE"), 1)
+	f.makeCustomer(); f.makeOrder("Top scissors"); eq(f.script.setManualGuide(true), true); f.tick(0.3)
+	eq(f.script.manualController.plan.state, "WAIT_AUTO_OPERATION"); eq(f.script.autoCut, false)
+	local resumed = 0
+	for _, thread in ipairs(f.threads) do
+		if coroutine.status(thread) == "suspended" then local ok, err = coroutine.resume(thread); assert(ok, err); resumed = resumed + 1 end
+	end
+	eq(resumed, 1); f.tick(0.3); eq(f.script.manualController.plan.state, "TARGET_UNAVAILABLE")
+	eq(f.script.manualGuide, true); eq(f.nativeCount("DONE"), 0); eq(f.nativeCount("SOLVE"), 1); eq(#f.remoteCalls, 0)
+end)
+test("fresh Auto ON with both active CutStation and an open Finish waits without re-solving", function()
+	local f = fixture(); f.finishOpen, f.cutActive, f.hud.Enabled = true, true, true
+	f.start(); f.script.setAutoCut(true); for _ = 1, 10 do f.tick() end
+	eq(f.script.controller.phase, "WAIT_FINISH"); eq(f.nativeCount("SOLVE"), 0); eq(f.nativeCount("DONE"), 0); eq(f.nativeCount("NEXT"), 0)
+end)
+test("reported OFF ON also works when the UI toggles happen between Heartbeats", function()
+	local f = reportedPauseFixture(); f.script.setAutoCut(true); f.tick(); f.tick(1.3)
+	for _ = 1, 6 do f.tick() end
+	eq(f.nativeCount("NEXT"), 1); eq(f.nativeCount("SOLVE"), 2); eq(f.nativeCount("DONE"), 1); assert(f.script.controller.phase ~= "BLOCKED")
+end)
+test("fallback UI also supports direct Auto to Manual handoff with one toggle per mode", function()
+	local f = fixture({ httpFails = true }); f.start(); f.toCutting(); eq(f.script.setManualGuide(true), true)
+	f.tick(10); eq(f.script.autoCut, false); eq(f.script.manualGuide, true); eq(f.nativeCount("DONE"), 0)
+	local gui = f.playerGui:FindFirstChild("BarberEmpireFallback"); local auto, manual = 0, 0
+	for _, object in ipairs(gui:GetDescendants()) do
+		if object:IsA("TextButton") and object.Text == "Auto Cut: OFF" then auto = auto + 1 end
+		if object:IsA("TextButton") and object.Text == "Manual Guide: ON" then manual = manual + 1 end
+	end
+	eq(auto, 1); eq(manual, 1); eq(#f.remoteCalls, 0)
+end)
+test("legacy false-pause migration is restricted to the affected 3.3.0 version", function()
+	local f = legacyPauseFixture(); f.shared.BarberEmpire.version = "3.2.0"; f.start()
+	eq(f.script.controller.phase, "BLOCKED"); f.script.setAutoCut(true); f.tick(30); eq(#f.nativeCalls, 0)
+end)
+test("Rescan cannot discard a tracked yielding Done merely because all UI is closed", function()
+	local f = fixture({ noFireSignal = true, yieldDone = true }); f.start(); f.toCutting(); f.tick(3); f.tick(); f.script.setAutoCut(false)
+	f.finishOpen, f.cutActive, f.hud.Enabled, f.videoOpen = false, false, false, false
+	f.script.retry(); eq(f.script.controller.ready, true); assert(f.script.controller.session)
+	eq(coroutine.status(f.doneThread), "suspended"); eq(f.nativeCount("DONE"), 1); eq(f.nativeCount("NEXT"), 0)
+	local ok, err = coroutine.resume(f.doneThread); assert(ok, err); f.videoOpen = false; f.script.retry()
+	eq(f.script.controller.ready, false); eq(f.script.controller.session, nil); eq(f.script.controller.phase, "DISCOVER")
 end)
 print(string.format("Runtime tests (mocked): %d passed, %d failed", passed, failed))
 assert(failed == 0, tostring(failed) .. " runtime test(s) failed")

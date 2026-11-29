@@ -1,4 +1,4 @@
--- Barber Empire | PlaceId 129516203408961 | v3.3.0
+-- Barber Empire | PlaceId 129516203408961 | v3.3.1
 -- Standalone client script. Research, protocol limits, and tests: docs/BarberEmpire.md.
 -- Native CutStation solver + original Done handler. No fabricated rating/payment payload.
 -- No random remote calls or score hooks. Done follows the native solver, never a raw rating submission.
@@ -67,7 +67,7 @@ local function newAutoCutController(ports, overrides)
 	local self = { engine = "native-client", alive = true, enabled = false, busy = false, ready = false,
 		phase = "DISCOVER", detail = "Auto Cut OFF. Adapter client belum dimuat.", history = {},
 		request = nil, requestKind = nil, session = nil, video = nil, nextIssued = false,
-		nextAt = 0, discoveryAt = ports.now(), character = nil, cutSerial = 0,
+		nextAt = 0, discoveryAt = ports.now(), character = nil, cutSerial = 0, pausePending = false,
 		metrics = { started = 0, solved = 0, submitted = 0, completed = 0, posted = 0, errors = 0 } }
 
 	function self:status(phase, detail)
@@ -95,6 +95,10 @@ local function newAutoCutController(ports, overrides)
 		local desired = value == true
 		if not self.alive or self.enabled == desired then return end
 		self.enabled = desired
+		if not desired then
+			self.pausePending, self.pauseIdleAt, self.pauseUnknownAt = true, nil, nil
+			self.pauseSawInactive = self.lastSnapshot ~= nil and self.lastSnapshot.active == false
+		elseif self.pausePending then self:refreshWaits(ports.now()) end
 		if desired and not self.ready and self.phase ~= "BLOCKED" then
 			self.discoveryAt, self.nextAt = ports.now(), 0
 		end
@@ -105,7 +109,7 @@ local function newAutoCutController(ports, overrides)
 		self:cancelRequest()
 		self.session, self.video, self.nextIssued, self.character = nil, nil, false, nil
 		self.ready, self.discoveryAt, self.nextAt, self.uiWaitAt = false, ports.now(), 0, nil
-		self.blocked = false
+		self.blocked, self.pausePending, self.pauseIdleAt, self.pauseUnknownAt, self.pauseSawInactive = false, false, nil, nil, nil
 		self:status("DISCOVER", "Rescan siap. Pastikan sesi lama benar-benar selesai sebelum ON.")
 		return true
 	end
@@ -116,6 +120,23 @@ local function newAutoCutController(ports, overrides)
 			local value = previous.metrics[key]
 			if Policy.finite(value) and value >= 0 then self.metrics[key] = value end
 		end
+	end
+
+	function self:restoreLegacyPause(previous)
+		local prefix = "Sesi berubah/selesai saat Auto Cut OFF."
+		if type(previous) ~= "table" or previous.engine ~= self.engine or previous.phase ~= "BLOCKED"
+			or type(previous.detail) ~= "string" or previous.detail:sub(1, #prefix) ~= prefix
+			or previous.busy == true or previous.request ~= nil or previous.nextIssued == true
+			or type(previous.session) ~= "table" or previous.session.doneIssued ~= true then return false end
+		-- Only the specific 3.3.0 false pause block is migrated. Preserve the Done
+		-- latch until fresh native state is read; never replay the old submission.
+		self.session = table.clone(previous.session)
+		self.video = type(previous.video) == "table" and table.clone(previous.video) or nil
+		self.character = previous.character
+		self.cutSerial = Policy.finite(previous.cutSerial) and math.max(0, previous.cutSerial) or 0
+		self.pausePending = true
+		self:status("DISCOVER", "Block pause v3.3.0 dipulihkan. ON memvalidasi ulang state game dengan latch Done lama tetap tersimpan.")
+		return true
 	end
 
 	function self:destroy()
@@ -133,7 +154,7 @@ local function newAutoCutController(ports, overrides)
 		self.request, self.requestKind, self.requestAt = job, kind, ports.now()
 	end
 
-	function self:consumeRequest()
+	function self:consumeRequest(whilePaused)
 		local job, kind = self.request, self.requestKind
 		if not job then return true end
 		local completedAt = job.completedAt or ports.now()
@@ -142,7 +163,7 @@ local function newAutoCutController(ports, overrides)
 			self:block(kind .. " timeout; hasil belum pasti. Tidak mengulang aksi otomatis. Salin Laporan Auto Cut.")
 			return false
 		end
-		if not self.enabled or not job.done then return false end
+		if (not self.enabled and not whilePaused) or not job.done then return false end
 		self.request, self.requestKind = nil, nil
 		if not job.ok or job.value == false then
 			self:block(kind .. " gagal: " .. tostring(job.error or "API mengembalikan false") .. ". Salin Laporan Auto Cut.")
@@ -165,6 +186,157 @@ local function newAutoCutController(ports, overrides)
 			self:status("POST_CUT", "Post dikirim melalui ClipTok asli; menunggu UI mengonfirmasi posted.")
 		elseif kind == "NEXT" then
 			self:status("WAIT_CUSTOMER", "Alur pelanggan asli dipanggil sekali; menunggu CutStation aktif.")
+		end
+		return true
+	end
+
+	-- Pausing relinquishes dispatch, not observation. Consume finished jobs and
+	-- retire stale ownership without calling solve/Done/Post/Next while OFF.
+	function self:refreshWaits(now)
+		if self.session then
+			self.session.doneWaitAt = nil
+			if self.session.doneIssued then self.session.resultWaitAt = now end
+		end
+		if self.video then self.video.since = now end
+		if self.nextIssued then self.nextIssuedAt = now end
+		self.uiWaitAt = nil
+	end
+
+	function self:observeExternalDone(state, now)
+		local prior = self.session
+		if prior and prior.solved and not prior.doneIssued and not state.active
+			and (state.videoOpen or state.dialogOpen == true or (Policy.finite(state.cuts)
+				and Policy.finite(prior.baselineCuts) and state.cuts > prior.baselineCuts)) then
+			prior.doneIssued, prior.doneAt, prior.externalDone = true, now, true
+			self:status("VERIFYING", "Done/progres game teramati setelah solver, tanpa dispatch Done script. Tidak mengirim ulang.")
+		end
+	end
+
+	function self:observeVideo(state, now)
+		if self.session then
+			if self.session.doneIssued then self.metrics.completed = self.metrics.completed + 1 end
+			self.session = nil
+		end
+		self.video = self.video or { since = now }
+		local video = self.video
+		if state.videoPosted then
+			if video.postIssued and not video.counted then self.metrics.posted = self.metrics.posted + 1; video.counted = true end
+			video.postedAt = video.postedAt or now
+		end
+		return video
+	end
+
+	function self:retirePaused(state, detail)
+		self.session, self.video, self.nextIssued = nil, nil, false
+		self.uiWaitAt, self.pauseIdleAt, self.pauseUnknownAt, self.pauseSawInactive, self.nextAt = nil, nil, nil, nil, 0
+		self.character = state.character
+		if self.enabled then self.pausePending = false end
+		-- Deliberately do not count an unseen result or erase a real error.
+		self:status("READY", detail)
+	end
+
+	function self:observePaused()
+		if self.request then
+			self:consumeRequest(true)
+			if self.blocked then return false end
+			if self.request then
+				self:status("PAUSED_OPERATION", "Aksi yang sudah dikirim masih berjalan. Tidak memulai aksi baru; menunggu hasil/watchdog.")
+				return false
+			end
+		end
+		if not self.ready then
+			if self.enabled and not (self.session or self.video or self.nextIssued) then self.pausePending = false end
+			return true
+		end
+		local now, state = ports.now(), ports.snapshot(true)
+		self.lastSnapshot = state
+		if not state.active then self.pauseSawInactive = true end
+		if not self.enabled then self:refreshWaits(now) end
+		self:observeExternalDone(state, now)
+		if state.dialogOpen == true then
+			self.pauseIdleAt, self.pauseUnknownAt = nil, nil
+			if self.session and self.session.doneIssued then self.session.resultWaitAt = now end
+			self:status(self.enabled and "WAIT_FINISH" or "PAUSED_FINISH", "Finish/produk game masih terbuka. Selesaikan di game; pause tidak membatalkan handler Done.")
+			return false
+		end
+		if state.videoOpen then
+			self.pauseIdleAt, self.pauseUnknownAt = nil, nil
+			self:observeVideo(state, now)
+			if self.enabled then self.pausePending = false end
+			self:status("PAUSED_RESULT", "Hasil ClipTok teramati saat pause. Tidak Post/Next selama OFF; ON melanjutkan dari hasil ini.")
+			return true
+		end
+		if state.doneBusy == true then
+			self.pauseIdleAt, self.pauseUnknownAt = nil, nil
+			self:status("WAIT_NATIVE_DONE", "Handler Done asli masih berjalan. Menunggu game, bukan menjalankan Done atau pelanggan baru.")
+			return false
+		end
+		if self.nextIssued then
+			if state.active then
+				self.nextIssued, self.video, self.nextAt = false, nil, 0
+			else
+				self:status("PAUSED_NEXT", "Next/Call sudah pernah dikirim. ON menunggu CutStation; tidak mengirim pelanggan duplikat.")
+				if self.enabled then self.pausePending = false end
+				return true
+			end
+		end
+		local session = self.session
+		local characterChanged = self.character and state.character and self.character ~= state.character
+		local counterChanged = session and Policy.finite(session.baselineCuts) and state.cuts ~= session.baselineCuts
+		local buttonChanged = session and session.doneButton and state.doneButton and session.doneButton ~= state.doneButton
+		if state.active and counterChanged and not characterChanged and not buttonChanged and not self.pauseSawInactive then
+			-- Cuts may increment before the old native handler closes CutStation.
+			-- A counter alone must not turn that same still-active cut into a fresh solver.
+			if self.enabled then
+				self.pauseUnknownAt = self.pauseUnknownAt or now
+				if now - self.pauseUnknownAt >= config.resultTimeout then
+					self:block("Cuts berubah saat pause tanpa transisi sesi yang teramati. Tidak memakai Done/solver lama; salin laporan.")
+					return false
+				end
+			else self.pauseUnknownAt = nil end
+			self:status("WAIT_PAUSED_STATE", "Cuts berubah, tetapi CutStation lama masih aktif. Menunggu batas sesi; tidak menjalankan solver atau Done kedua.")
+			return false
+		end
+		if characterChanged or (state.active and (counterChanged or buttonChanged)) or (session and not session.doneIssued and not state.active) then
+			self:retirePaused(state, "Sesi lama berakhir/berganti saat pause; latch lama dilepas. ON memakai sesi yang baru, bukan Done lama.")
+			return true
+		end
+		if (session and session.doneIssued and not state.active) or (self.video and not state.active) then
+			local quiet = state.videoKnown == true and state.dialogOpen == false
+			if quiet then
+				self.pauseUnknownAt = nil
+				self.pauseIdleAt = self.pauseIdleAt or now
+				if now - self.pauseIdleAt >= config.cooldown then
+					self:retirePaused(state, "CutStation, Finish, dan ClipTok tertutup stabil setelah pause. Catatan sesi lama dilepas; tidak mengklaim hasil yang tidak teramati.")
+					return true
+				end
+				self:status("WAIT_SETTLE", "Sesi game sudah tertutup; menunggu jeda stabil singkat sebelum melepas catatan Auto lama.")
+			else
+				self.pauseIdleAt = nil
+				if self.enabled then
+					self.pauseUnknownAt = self.pauseUnknownAt or now
+					if now - self.pauseUnknownAt >= config.resultTimeout then
+						self:block("Status Finish/ClipTok setelah pause belum dapat dipastikan. Tidak mengulang Done/Next; salin laporan.")
+						return false
+					end
+				else self.pauseUnknownAt = nil end
+				self:status("WAIT_PAUSED_STATE", "CutStation tertutup; menunggu status Finish/ClipTok yang pasti. Manual baca-saja tetap boleh dipilih.")
+			end
+			return false
+		end
+		if self.video and state.active then
+			self:retirePaused(state, "Hasil lama ditutup dan pelanggan baru aktif saat pause; ON menjalankan solver baru, bukan mengulang Done/Post lama.")
+			return true
+		end
+		self.pauseIdleAt, self.pauseUnknownAt = nil, nil
+		self.character = state.character
+		if not session or not session.doneIssued then
+			if self.enabled then self.pausePending = false end
+		end
+		if not self.enabled then
+			self:status(state.active and "PAUSED_CUT" or "READY", state.active
+				and "Auto Cut OFF; haircut aktif boleh diteruskan manual. Sesi yang sama dapat dilanjutkan tanpa solver ganda."
+				or "Auto Cut OFF; tidak ada aksi baru. Manual siap, atau ON untuk melanjutkan dari state game terbaru.")
 		end
 		return true
 	end
@@ -193,13 +365,8 @@ local function newAutoCutController(ports, overrides)
 			self:status("WAIT_CHARACTER", "Menunggu karakter hidup dan HumanoidRootPart."); return
 		end
 		self.character = snapshot.character
+		self:observeExternalDone(snapshot, now)
 		local prior = self.session
-		if prior and prior.solved and not prior.doneIssued and not snapshot.active
-			and (snapshot.videoOpen or snapshot.dialogOpen == true or (Policy.finite(snapshot.cuts)
-				and Policy.finite(prior.baselineCuts) and snapshot.cuts > prior.baselineCuts)) then
-			prior.doneIssued, prior.doneAt, prior.externalDone = true, now, true
-			self:status("VERIFYING", "Done/progres game teramati setelah solver, tanpa dispatch Done script. Tidak mengirim ulang.")
-		end
 		if prior and not prior.doneIssued then
 			if snapshot.videoOpen or (Policy.finite(prior.baselineCuts) and snapshot.cuts ~= prior.baselineCuts)
 				or (prior.doneButton and snapshot.doneButton and prior.doneButton ~= snapshot.doneButton) then
@@ -227,6 +394,13 @@ local function newAutoCutController(ports, overrides)
 			self:status("WAIT_INPUT", snapshot.inputReason or "Tutup chat/menu dan fokuskan game agar Auto Cut dilanjutkan.")
 			return
 		end
+		if snapshot.dialogOpen == true then
+			if self.session and self.session.doneIssued then self.session.resultWaitAt = now end
+			if self.video then self.video.since = now end
+			if self.nextIssued then self.nextIssuedAt = now end
+			self:status("WAIT_FINISH", "Finish/produk asli masih terbuka. Selesaikan di game; tidak mengirim solver/Post/Next melewati dialog.")
+			return
+		end
 		if self.nextIssued then
 			if snapshot.active and not snapshot.videoOpen then
 				self.nextIssued, self.video, self.nextAt = false, nil, 0
@@ -238,15 +412,8 @@ local function newAutoCutController(ports, overrides)
 		end
 
 		if snapshot.videoOpen then
-			if self.session then
-				if self.session.doneIssued then self.metrics.completed = self.metrics.completed + 1 end
-				self.session = nil
-			end
-			self.video = self.video or { since = now }
-			local video = self.video
+			local video = self:observeVideo(snapshot, now)
 			if snapshot.videoPosted then
-				if video.postIssued and not video.counted then self.metrics.posted = self.metrics.posted + 1; video.counted = true end
-				video.postedAt = video.postedAt or now
 				self:status("WAIT_NEXT", "Video posted pada UI game; menunggu hasil siap lalu Next Customer asli.")
 				if now - video.postedAt >= config.cooldown then self:nextCustomer(snapshot) end
 			elseif snapshot.videoReady and not video.postIssued and snapshot.videoCanPost == false then
@@ -268,11 +435,6 @@ local function newAutoCutController(ports, overrides)
 
 		local session = self.session
 		if session and session.doneIssued then
-			if snapshot.dialogOpen == true then
-				session.resultWaitAt = now
-				self:status("WAIT_FINISH", "Dialog Finish/produk asli terbuka. Pilih/terapkan lewat UI game; tidak memalsukan produk atau melewatinya.")
-				return
-			end
 			-- A counter change alone cannot close the outcome: native ClipTok is
 			-- required by this profile. Do not skip a slow Finish/product flow.
 			if now - (session.resultWaitAt or session.doneAt) >= config.resultTimeout then
@@ -321,9 +483,6 @@ local function newAutoCutController(ports, overrides)
 			else
 				self:status("CUTTING", "Solver sudah dipanggil; menunggu minimum 2.8 detik sejak sesi teramati.")
 			end
-		elseif snapshot.dialogOpen == true then
-			self.uiWaitAt = nil
-			self:status("WAIT_FINISH", "Dialog Finish/produk sesi sebelumnya masih terbuka. Selesaikan di game sebelum Next.")
 		else
 			self.uiWaitAt = nil
 			self:nextCustomer(snapshot)
@@ -343,13 +502,9 @@ local function newAutoCutController(ports, overrides)
 					self:block(tostring(self.requestKind) .. " timeout; tidak mengulang aksi yang hasilnya belum pasti.")
 				end
 			end
-			if not self.enabled and self.ready and self.session and self.phase ~= "BLOCKED" then
-				local state = ports.snapshot(true)
-				local session = self.session
-				if state.videoOpen or not state.active or (state.character and self.character ~= state.character)
-					or (Policy.finite(state.cuts) and Policy.finite(session.baselineCuts) and state.cuts > session.baselineCuts) then
-					self:block("Sesi berubah/selesai saat Auto Cut OFF. Tidak melanjutkan Done ke pelanggan lain; pastikan kosong lalu Rescan.")
-				end
+			if self.phase ~= "BLOCKED" and (not self.enabled or self.pausePending) then
+				local resumeReady = self:observePaused()
+				if not self.enabled or not resumeReady then return end
 			end
 			if self.enabled and self.phase ~= "BLOCKED" then self:advance() end
 		end, function(value) return tostring(value) end)
@@ -629,6 +784,12 @@ local function newManualGuideController(ports)
 		if not self.alive or not self.enabled or self.busy or ports.now() < self.nextAt then return end
 		self.busy, self.nextAt = true, ports.now() + 0.25
 		local ok, err = pcall(function()
+			local waiting = ports.waiting and ports.waiting()
+			if waiting then
+				ports.clear()
+				self.plan = { state = "WAIT_AUTO_OPERATION", detail = waiting, steps = {} }
+				return
+			end
 			local snapshot = ports.read()
 			if snapshot.hudOpen and (not snapshot.alive or (self.character and snapshot.character ~= self.character)) then self.blockedHud = snapshot.hud end
 			if not snapshot.hudOpen or snapshot.hud ~= self.blockedHud then self.blockedHud = nil end
@@ -652,7 +813,7 @@ local function newManualGuideController(ports)
 end
 -- END TESTABLE MANUAL
 
-local VERSION = "3.3.0"
+local VERSION = "3.3.1"
 local PLACE_ID = 129516203408961
 if game.PlaceId ~= PLACE_ID then
 	warn("[BarberEmpire] Game salah; tidak memasang UI, koneksi, atau mengirim remote. PlaceId=" .. tostring(game.PlaceId))
@@ -1671,6 +1832,7 @@ function nativeClient.snapshot(ready)
 	local counter = stats and stats:FindFirstChild("Cuts")
 	local cuts = counter and (counter:IsA("IntValue") or counter:IsA("NumberValue")) and counter.Value or nil
 	local state = { character = character, alive = humanoid ~= nil and humanoid.Health > 0 and root ~= nil,
+		doneBusy = nativeClient.doneWork ~= nil and nativeClient.doneWork.running == true,
 		cuts = Policy.finite(cuts) and cuts or nil, active = false, videoOpen = false, videoReady = false, videoPosted = false, videoKnown = false }
 	if ready then
 		state.active = nativeClient.isActive()
@@ -1707,7 +1869,7 @@ function nativeClient.snapshot(ready)
 	nativeClient.last = state
 	nativeClient.report.observed = { active = state.active, uiReady = state.uiReady, doneReady = state.doneReady,
 		videoKnown = state.videoKnown, videoOpen = state.videoOpen, videoReady = state.videoReady, videoPosted = state.videoPosted,
-		dialogOpen = state.dialogOpen, inputBlocked = state.inputBlocked, doneDispatchReady = state.doneDispatchReady }
+		dialogOpen = state.dialogOpen, inputBlocked = state.inputBlocked, doneDispatchReady = state.doneDispatchReady, doneBusy = state.doneBusy }
 	return state
 end
 
@@ -1797,6 +1959,18 @@ function nativeClient.checkInput()
 	if not ok or not keep then nativeClient.releaseInput() end
 end
 
+local function gameOwnedDone(route, callback, button, expected)
+	local work = { running = true, character = expected.character, button = button }
+	local report = { busy = true, route = route, at = os.clock() }
+	nativeClient.doneWork, nativeClient.report.doneWork = work, report
+	task.spawn(function()
+		local ok, err = pcall(callback)
+		work.running, work.ok = false, ok
+		report.busy, report.ok, report.completedAt = false, ok, os.clock()
+		if not ok and BarberEmpire.enabled and controller then controller:block(route .. " gagal: " .. tostring(err)) end
+	end)
+end
+
 local function dispatchDone(button, job, expected)
 	assert(button and canUseButton(button), "Tombol Done asli belum terlihat/aktif")
 	local callback, ambiguity = originalDoneCallback(button)
@@ -1804,10 +1978,7 @@ local function dispatchDone(button, job, expected)
 	if callback then
 		nativeClient.report.doneRoute = "Original CutStation Done callback"
 		-- Original game work may yield in Finish. Do not own/cancel that thread.
-		task.spawn(function()
-			local ok, err = pcall(callback)
-			if not ok and BarberEmpire.enabled and controller then controller:block("Callback Done asli gagal: " .. tostring(err)) end
-		end)
+		gameOwnedDone("Callback Done asli", callback, button, expected)
 		return true
 	end
 	local fire = global("firesignal")
@@ -1815,10 +1986,7 @@ local function dispatchDone(button, job, expected)
 		nativeClient.report.doneRoute = "Original Done.Activated"
 		-- Some executors run the signal's callback inline, and Done can wait in
 		-- Finish. Its thread must not be owned by the cancellable dispatch job.
-		task.spawn(function()
-			local ok, err = pcall(fire, button.Activated)
-			if not ok and BarberEmpire.enabled and controller then controller:block("Done.Activated gagal: " .. tostring(err)) end
-		end)
+		gameOwnedDone("Done.Activated", function() fire(button.Activated) end, button, expected)
 		return true
 	end
 	-- Independent public reference observes Return as the game's Done shortcut.
@@ -2009,6 +2177,7 @@ local function diagnostics()
 			.. " WorkerFault=" .. tostring(workerFault),
 		"Cash=" .. tostring(state.cash) .. " Clients=" .. tostring(state.clients) .. " Reserve=" .. tostring(BarberEmpire.reserveCash),
 		"Engine=" .. (controller and controller.engine or "INIT"),
+		"PauseReconcile=" .. tostring(controller and controller.pausePending) .. " OwnedDoneBusy=" .. tostring(nativeClient.doneWork and nativeClient.doneWork.running or false),
 		"Native adapter=" .. HttpService:JSONEncode(nativeClient.report),
 		"Metrics=" .. HttpService:JSONEncode(metrics), "Aux=" .. auxiliaryReason,
 		"Capabilities (Done: matching callback, Activated, OR guarded Return; no score override):"
@@ -2059,7 +2228,7 @@ local function setAutoCut(value)
 	if not BarberEmpire.autoCut then nativeClient.releaseInput() end
 	if controller then controller:setEnabled(BarberEmpire.autoCut) end
 	note(BarberEmpire.autoCut and "Auto Cut ON: menunggu worker/native client; status ada di Main."
-		or "Auto Cut OFF: tidak mengirim aksi baru. Aksi game yang sudah terkirim tidak bisa ditarik kembali.")
+		or "Auto Cut OFF = pause; Manual boleh ON. Tidak mengirim aksi baru, tetapi handler game yang sudah terkirim tetap diselesaikan game.")
 	if autoToggle and autoToggle.CurrentValue ~= BarberEmpire.autoCut then
 		pcall(function() autoToggle:Set(BarberEmpire.autoCut) end)
 	end
@@ -2069,15 +2238,8 @@ BarberEmpire.setAutoCut = setAutoCut
 setManualGuide = function(value)
 	if not BarberEmpire.enabled or syncingManualToggle then return false end
 	local desired = value == true
-	if desired and controller and (controller.busy or controller.session or controller.request or controller.nextIssued or controller.phase == "BLOCKED") then
-		desired = false
-		manualController:setEnabled(false)
-		manualController.plan = { state = "WAIT_AUTO_CUT", detail = "Sesi Auto Cut belum selesai/masih BLOCKED. Selesaikan sesi; OFF > Rescan sebelum beralih ke Manual.", steps = {} }
-		note(manualController.plan.detail)
-	else
-		if desired and BarberEmpire.autoCut then setAutoCut(false) end
-		manualController:setEnabled(desired)
-	end
+	if desired and BarberEmpire.autoCut then setAutoCut(false) end
+	manualController:setEnabled(desired)
 	BarberEmpire.manualGuide = desired
 	if manualToggle and manualToggle.CurrentValue ~= desired then
 		syncingManualToggle = true
@@ -2093,8 +2255,8 @@ local function retryAfterManualSession()
 	if hudOpen() then note("Selesaikan/tutup sesi CutHUD dahulu sebelum Rescan."); return end
 	if nativeClient.cut then
 		local ok, state = pcall(nativeClient.snapshot, true)
-		if ok and (state.videoOpen or state.dialogOpen == true) then
-			note("Selesaikan Finish/ClipTok/Next asli dahulu sebelum Rescan; jangan memotong alur hasil yang masih berjalan."); return
+		if ok and (state.videoOpen or state.dialogOpen == true or state.doneBusy == true) then
+			note("Selesaikan Finish/ClipTok/Next atau tunggu handler Done asli selesai sebelum Rescan; jangan memotong alur hasil yang masih berjalan."); return
 		end
 	end
 	local ok, reason = controller:reset()
@@ -2131,12 +2293,23 @@ controller = newAutoCutController({
 	changed = function(phase, detail) if phase == "BLOCKED" then note(detail) end end
 })
 controller:restoreMetrics(previousController)
-if interruptedPrevious then
+local recoveredLegacyPause = type(previousScript) == "table" and previousScript.version == "3.3.0"
+	and controller:restoreLegacyPause(previousController)
+if interruptedPrevious and not recoveredLegacyPause then
 	controller:block("Script dijalankan ulang saat sesi sebelumnya belum pasti. Selesaikan sesi di game, lalu OFF > Rescan.")
 end
 BarberEmpire.controller = controller
 manualController = newManualGuideController({
-	now = os.clock, read = guideRuntime.read, show = guideRuntime.show, clear = guideRuntime.clear
+	now = os.clock, read = guideRuntime.read, show = guideRuntime.show, clear = guideRuntime.clear,
+	waiting = function()
+		local job = controller.request
+		if job and not job.done and controller.requestKind ~= "INIT" then
+			return "Manual ON; menunggu operasi " .. tostring(controller.requestKind) .. " yang sudah dikirim selesai. Panduan mulai otomatis, tanpa toggle ulang."
+		end
+		if nativeClient.doneWork and nativeClient.doneWork.running then
+			return "Manual ON; Done asli masih menyelesaikan Finish/hasil. Selesaikan dialog game; panduan aktif otomatis setelah handler selesai."
+		end
+	end
 })
 BarberEmpire.manualController = manualController
 
@@ -2194,14 +2367,14 @@ local function createRayfieldUI()
 	statusElement = main:CreateParagraph({ Title = "Status Auto Cut", Content = statusText() })
 	main:CreateButton({ Name = "Salin Laporan Auto Cut", Callback = copyDiagnostics })
 	main:CreateParagraph({ Title = "Solver client asli, bukan kirim rating 5", Content =
-		"CutStation.isActive > autoPerfect > Done asli > ClipTok > Next/Call. ON juga memproses haircut yang sudah aktif. Jika tertahan Finish/produk, selesaikan dialog atau kirim laporan. Tidak ada pemalsuan score/produk." })
+		"CutStation.isActive > autoPerfect > Done asli > ClipTok > Next/Call. OFF bisa ON lagi tanpa Rescan normal. Manual ON mengambil alih baca-saja. Jika tertahan Finish/produk, selesaikan dialog game. Tidak ada pemalsuan score/produk." })
 
 	local manual = window:CreateTab("Manual", 4483362458)
 	manual:CreateSection("Panduan potong manual — satu toggle")
 	manualToggle = manual:CreateToggle({ Name = "Manual Guide", CurrentValue = false, Flag = "ManualGuide", Callback = setManualGuide })
 	manualStatusElement = manual:CreateParagraph({ Title = "Status Manual", Content = guideRuntime.text(manualController.plan) })
 	manual:CreateParagraph({ Title = "Nyalakan SEBELUM melayani", Content =
-		"ON sebelum melayani > buka CutHUD. Hanya part/target strand yang terbaca diberi penanda. Tanpa data target: TARGET_UNAVAILABLE, bukan lokasi tebakan. Lo tetap equip dan potong sendiri." })
+		"ON sebelum melayani > buka CutHUD. Hanya part/target strand yang terbaca diberi penanda. Tanpa data target: TARGET_UNAVAILABLE, bukan lokasi tebakan. Manual boleh ON setelah Auto; operasi yang benar-benar masih berjalan ditunggu otomatis. Lo tetap equip dan potong sendiri." })
 	manual:CreateParagraph({ Title = "Warna & batas panduan", Content =
 		"Cyan: Clippers | Kuning: Scissors | Pink: Razor | Oranye: Trimmer | Ungu: Sponge. Hijau: pertahankan/sesuai target. Merah: stop/konflik. Guard ? berarti belum diketahui. Nama/gambar hairstyle saja tidak dipakai untuk mengarang guard." })
 

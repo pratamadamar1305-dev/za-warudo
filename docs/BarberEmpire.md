@@ -1,20 +1,51 @@
-# Barber Empire — v3.3.0, native-client Auto Cut
+# Barber Empire — v3.3.1, pause/resume dan Manual handoff
 
 Target: **Barber Empire**, PlaceId **129516203408961**.
 
 ## Status dan alasan perubahan
 
-**Belum diverifikasi di client/server Roblox.** Sandbox pengembangan tidak menjalankan Roblox atau executor. Tes lokal di bawah bukan bukti Auto Cut sudah bekerja di perangkat pengguna atau menghasilkan lima bintang.
+**Sandbox pengembangan tidak menjalankan Roblox/executor.** Pengguna sekarang telah mengirim laporan runtime **v3.3.0** dan mengonfirmasi Auto bekerja saat pertama ON. Laporan menunjukkan jalur Next → solver → Done → Finish benar-benar teramati di client, lalu bug OFF/ON dan penolakan Manual. Itu bukan verifikasi bentuk rambut, acknowledgement server, atau lima bintang. Perbaikan v3.3.1 di bawah direproduksi dengan tes lokal, **belum diuji ulang di perangkat pengguna**.
 
-Laporan pengguna berlaku untuk **file v3.1.0 terbaru**, dengan gejala **“Ga terjadi apa apa.”** Pembaruan ini **tidak** menganggap penyebabnya loader lama.
+Laporan awal sebelumnya berlaku untuk **file v3.1.0 terbaru**, dengan gejala **“Ga terjadi apa apa.”** Pembaruan ini **tidak** menganggap penyebabnya loader lama.
 
 Ada kelemahan struktural yang terkonfirmasi dari kode v3.1: controller memanggil `NewCustomer → CutStart → PayCut`, tetapi **tidak menjalankan proses pemotongan pada client**. Mengirim angka rating 5 bukan solver rambut, dan fixture tes yang menerima payload itu bukan bukti game menerimanya. Jalur tersebut, receipt rekaan, ledger token, serta penghitung five-star yang bergantung pada schema tidak terverifikasi **sudah dihapus**, bukan dipertahankan sebagai fallback.
 
 v3.2 memakai profil client yang ditemukan pada dua sumber publik terpisah: **`HairLab.Client.CutStation.isActive / autoPerfect / ui`**. API divalidasi pada runtime, solver dipanggil sebelum tombol Done asli, lalu controller mengamati alur ClipTok. Ini memperbaiki kelemahan implementasi tersebut, **tetapi belum membuktikan seluruh penyebab gejala pengguna sudah terisolasi atau beres**. Nama `autoPerfect` sendiri juga bukan bukti hasil lima bintang.
 
+### v3.3.1 — perbaikan berdasarkan laporan runtime pengguna
+
+**Ini bug lifecycle script, bukan alasan loader lama atau worker tidak berjalan.** Laporan memiliki `Heartbeat=3551`, umur tick 0, `WorkerFault=nil`, serta started/solved/submitted masing-masing 1. Urutan penting dari laporan:
+
+| Waktu client | Yang teramati |
+| --- | --- |
+| 69.70 | Done asli didispatch setelah solver. |
+| 69.72 | Finish/produk terbuka. |
+| 74.57 | Finish tidak lagi terdeteksi; menunggu hasil. |
+| 78.66, Auto OFF | CutStation tidak aktif; controller justru membuat `BLOCKED: Sesi berubah/selesai saat Auto Cut OFF`. |
+| Sesudahnya | ON tidak menghapus block; Manual ditolak karena session/phase Auto yang tersisa. |
+
+Akar masalah v3.3.0:
+
+1. Jalur OFF menganggap setiap penutupan CutStation/perubahan progres sebagai error, **termasuk setelah Done sudah dikirim**. Job selesai juga tidak dikonsumsi selama OFF. Akibatnya catatan sesi lama bisa menggantung atau menjadi block permanen.
+2. Toggle Manual menolak `controller.session/request/nextIssued/BLOCKED` secara global, bukan membedakan catatan stale dengan operasi yang benar-benar masih berjalan. Padahal Manual adalah pembaca, bukan pemotong otomatis kedua.
+
+Perubahan v3.3.1:
+
+- **OFF = pause dispatch + observasi read-only.** Hasil job yang sudah selesai tetap dikonsumsi tepat sekali. Tidak ada solver/Done/Post/Next baru selama OFF.
+- Sesi aktif yang sama menyimpan latch solver/Done agar ON tidak mengulangnya. Sesi yang teramati selesai/berbeda saat pause dilepas sebagai catatan lama, bukan langsung `BLOCKED`. Pergantian tidak didasarkan pada kenaikan Cuts saja: transisi inactive/UI/karakter harus mendukungnya.
+- Jika sesudah Done CutStation tidak aktif, Finish diketahui tertutup, ClipTok diketahui tertutup, dan dispatch Done yang terlacak tidak lagi berjalan, tunggu **1.2 detik state stabil**, lalu lepaskan catatan lama. Ini **bukan** menghitung hasil/rating yang tidak teramati. ON mengambil state game terbaru dan boleh memanggil pelanggan berikutnya lewat jalur native yang sudah divalidasi.
+- Video yang muncul ketika OFF tetap diamati, **tidak di-Post otomatis**. ON melanjutkan video yang sama tanpa mengulang Done/Post. Konfirmasi Post milik script dihitung sekali; hasil yang tidak pernah terlihat tidak diberi penghitung completion palsu.
+- Anggaran menunggu hasil/UI/Next tidak habis hanya karena lama OFF; watchdog operasi 8 detik tetap berlaku, termasuk saat OFF.
+- **Manual ON otomatis mematikan Auto dan boleh dipilih tanpa Rescan**, termasuk ketika Auto memiliki error tersimpan. Jika solver/dispatch yang sudah dikirim benar-benar belum selesai, toggle Manual **tetap ON**, plan sementara `WAIT_AUTO_OPERATION`, kemudian panduan mulai otomatis setelah operasi selesai—tidak perlu toggle ulang. Handler Done yang sedang Finish tetap tidak dibatalkan.
+- Finish yang diketahui terbuka ditangani sebelum solver/Post/Next, termasuk ketika flag CutStation masih aktif. Menunggu dialog bukan lagi error Next.
+- Penggantian file dari **v3.3.0 dengan pesan false block persis di laporan**, tanpa request lokal/Next yang belum pasti dan dengan latch Done tersimpan, memigrasikan latch tersebut lalu membaca ulang native state saat ON. Tidak menjalankan Done lama lagi dan **tidak** otomatis menghapus semua jenis BLOCKED. Rerun/error lain tetap memakai pengaman semula.
+- Diagnostik menambahkan `PauseReconcile`, `OwnedDoneBusy`, dan state dispatch Done. Busy hanya melacak thread dispatch/handler yang dimiliki wrapper tersebut; bukan bukti semua pekerjaan server selesai.
+
+Tes sengaja mereproduksi urutan laporan sebelum perbaikan dan gagal di v3.3.0, lalu lulus setelah perubahan. Uji juga mencakup OFF/ON antar-Heartbeat, in-flight replies, Finish yang yield, mode Manual tertunda otomatis, dan 20 siklus pause/result/manual-next tanpa duplikasi.
+
 ### Audit lanjutan v3.3 setelah v3.2 dikirim
 
-Pengguna meminta dilanjutkan sampai benar-benar berfungsi, bukan berhenti pada ketidakpastian. Audit kode v3.2 menemukan penghalang tambahan: **inisialisasi haircut masih bergantung pada ClipTok serta kapabilitas aktivasi Done**. Jadi CutStation yang valid bisa gagal sebelum solver mendapat kesempatan berjalan. Ini penghalang yang dapat dibuktikan dari implementasi, **belum diagnosis terkonfirmasi dari executor/perangkat pengguna**; belum ada hasil live v3.2 yang diberikan.
+Pengguna meminta dilanjutkan sampai benar-benar berfungsi, bukan berhenti pada ketidakpastian. Audit kode v3.2 menemukan penghalang tambahan: **inisialisasi haircut masih bergantung pada ClipTok serta kapabilitas aktivasi Done**. Jadi CutStation yang valid bisa gagal sebelum solver mendapat kesempatan berjalan. Ini penghalang yang dapat dibuktikan dari implementasi, **belum diagnosis terkonfirmasi dari executor/perangkat pengguna**; saat audit v3.3 tersebut belum ada hasil live v3.2 yang diberikan. Diagnosis OFF/ON sekarang ditopang laporan v3.3.0 pada bagian di atas.
 
 Perubahan v3.3:
 
@@ -31,6 +62,7 @@ Tes baru sengaja memvariasikan profil publik dan menangkap kegagalan cleanup/yie
 | Kriteria | Status pembaruan ini |
 | --- | --- |
 | Satu toggle Auto Cut | Diimplementasikan; tidak membutuhkan toggle Call/Solver/Done/Post/Next terpisah. |
+| OFF/ON dan Manual setelah Auto | False block pada laporan sudah direproduksi dan diperbaiki di lokal; perlu retest v3.3.1 pada client pengguna. |
 | Native solver sebelum Done | Diimplementasikan dan diuji dengan mock profil publik; masih perlu uji live. |
 | Tidak lagi mengirim `PayCut(..., 5, ...)` langsung | Jalur lama dihapus; tidak ada fallback payload/rating. |
 | Manual: satu toggle, ON sebelum melayani | Dipertahankan; tidak melakukan pemotongan/input otomatis. |
@@ -42,7 +74,7 @@ Tes baru sengaja memvariasikan profil publik dan menangkap kegagalan cleanup/yie
 
 1. Jalankan hanya satu hub. Rejoin bila masih ada loop/hook dari script lain; ini langkah menghindari konflik, bukan kesimpulan bahwa laporan v3.1 disebabkan versi lama.
 2. Selesaikan onboarding/klaim shop. Tunggu karakter hidup dengan Humanoid dan HumanoidRootPart.
-3. Jalankan **file `BarberEmpire.lua` v3.3.0 pembaruan ini**, lalu **Main → Auto Cut ON**. Perubahan lokal/branch yang belum di-push tidak otomatis muncul di loader `main`.
+3. Jalankan **file `BarberEmpire.lua` v3.3.1 pembaruan ini**, lalu **Main → Auto Cut ON**. Perubahan lokal/branch yang belum di-push tidak otomatis muncul di loader `main`.
 4. Lihat **Status Auto Cut**. Berbeda dari v3.1, Auto Cut **boleh memproses haircut yang sudah aktif** ketika lo memilih ON. Tidak perlu menutup haircut itu hanya karena dimulai manual.
 5. Jika `WAIT_CUSTOMER` menyebut jalur Next/Call belum tersedia, dekati interaksi Call/kursi milikmu, atau mulai **satu** pelanggan lewat UI game. Controller akan membaca sesi CutStation aktif. Jangan menyalakan toggle shop untuk mengatasi API haircut yang tidak cocok.
 6. Jika `WAIT_FINISH`, selesaikan pilihan/aplikasi produk lewat UI game. Script tidak memalsukan produk, stok, atau hasil apply dan tidak melompati dialog yang terdeteksi.
@@ -50,6 +82,10 @@ Tes baru sengaja memvariasikan profil publik dan menangkap kegagalan cleanup/yie
 
 Status tambahan yang perlu diperhatikan:
 
+- `PAUSED_CUT` / `PAUSED_RESULT` / `PAUSED_NEXT`: Auto OFF, state yang sudah dimulai tetap diamati. ON melanjutkan tanpa mengirim ulang aksi lama.
+- `WAIT_SETTLE`: state haircut/Finish/video tertutup; jeda stabil 1.2 detik sebelum melepas catatan Auto lama. Bukan block atau rating sukses.
+- `WAIT_NATIVE_DONE`: thread Done asli yang terlacak masih berjalan; selesaikan alur game, jangan kirim Done lagi.
+- Manual `WAIT_AUTO_OPERATION`: **toggle Manual sudah ON**; tunggu operasi yang sungguh masih berjalan. Panduan mulai sendiri setelahnya, tanpa Rescan/toggle ulang.
 - `WAIT_INPUT`: fokuskan game dan tutup chat/menu; tidak ada solver/Done/Post/Next baru selama input pemain aktif.
 - `WAIT_DONE` dengan alasan route tidak aman: rambut sudah diserahkan ke solver, tetapi Done otomatis tidak tersedia/konteks Return tidak aman. Tekan Done asli game sendiri sebelum batas tunggu, atau lepaskan seleksi GUI lain jika memakai fallback Return.
 - `WAIT_VIDEO`: solver/Done sudah diserahkan, pembaca hasil belum siap. Periksa hasil game; jangan menganggap angka counter script sebagai rating dan jangan memulai pelanggan lain ketika hasil lama belum selesai.
@@ -71,7 +107,9 @@ DISCOVER → INITIALIZING → READY
                                     ↓
                               WAIT_CUSTOMER → sesi aktif berikutnya
 
-Error/timeout/aksi ambigu → BLOCKED (tetap terblokir sampai reset eksplisit)
+OFF → observasi pause → ON melanjutkan state game / Manual ON handoff baca-saja
+Normal selesai saat pause ≠ BLOCKED
+Error/timeout/aksi ambigu yang nyata → BLOCKED Auto (Manual baca-saja tetap boleh)
 ```
 
 - **Discovery:** hanya `ReplicatedStorage.HairLab.Client.CutStation` (ModuleScript) yang wajib. Retry pencarian setiap 2 detik, batas 20 detik; require single-flight/watchdog 8 detik. Exports CutStation yang tidak cocok memblokir dengan laporan. `ClipTok`/`Finish` masing-masing punya job opsional 8 detik; pencarian/validasi/error/timeout mereka tidak mematikan CutStation yang valid. Getters ClipTok yang error atau salah tipe dikarantina; module yang sama tidak dispam require. Modul yang baru muncul/diganti atau Rescan eksplisit dapat membuka binding baru. Watchdog membersihkan job yang sudah dimulai ketika OFF/mati, tetapi tidak memuat modul baru ketika OFF.
@@ -79,7 +117,7 @@ Error/timeout/aksi ambigu → BLOCKED (tetap terblokir sampai reset eksplisit)
 - **Solver:** tunggu 0.25 detik sejak sesi/UI teramati agar client sempat menyiapkan model, lalu panggil **`CutStation.autoPerfect()` sekali**. Interval settle mengikuti contoh publik; tidak membuktikan kesiapan seluruh versi game. Exception/return false/timeout tidak diabaikan.
 - **Done:** setelah solver kembali, tunggu setidaknya **2.8 detik sejak sesi teramati** dan 0.15 detik setelah solver dikonsumsi. Ini margin konservatif, **bukan konstanta atau garansi resmi game**. Jika `ui().done.Face` belum terlihat/interaktif, tunggu `WAIT_DONE` maksimal 25 detik, bukan klik tombol lain.
 - **Aktivasi Done, satu jalur saja:** (1) bila tersedia, **tepat satu fungsi callback berbeda** pada `ui().done.Face.Activated` dengan profil dua upvalue boolean/function; duplikasi entri fungsi yang sama didedup, callback disabled dilewati, beberapa kandidat berbeda memblokir; (2) jika tidak ditemukan profil tersebut, `firesignal` pada Activated tombol asli; (3) tanpa keduanya, satu down/up Return lewat VirtualInputManager yang didukung executor. Jalur keyboard hanya setelah solver/minimum waktu, pada sesi/karakter/UI/Cuts yang sama, Done benar-benar terlihat/interaktif dalam PlayerGui, window fokus, tidak ada textbox, Core menu diketahui tertutup, dan tidak ada seleksi GUI lain. Profil Return berasal dari contoh komunitas, bukan dokumentasi resmi game. Permission error tetap mungkin dan dilaporkan. Tidak ada MouseButton1Click tambahan, Enter global/retry, atau percobaan jalur berikutnya setelah aksi sudah diusahakan. Tidak ada kemampuan aktivasi sama sekali menghasilkan WAIT_DONE/manual completion terbatas, bukan menolak INIT/solver.
-- **Handler game:** callback Done asli bisa yield selama Finish/produk. Callback yang diinspeksi maupun pemanggilan firesignal Done ditempatkan di thread dispatch terpisah dari job yang dapat dibatalkan, karena beberapa executor dapat menjalankan listener inline. OFF/unload/watchdog tidak membatalkan thread handler Done itu di tengah proses. Script hanya memiliki dan melepas input down/hold-nya sendiri. Error dispatch/callback yang tertangkap membuat BLOCKED lengket, tidak tertimpa sukses semu dan tidak mencoba Done alternatif.
+- **Handler game:** callback Done asli bisa yield selama Finish/produk. Wrapper v3.3.1 melacak busy/selesai dari dispatch yang diluncurkan sehingga state UI kosong belum dianggap idle saat callback masih berjalan. Callback yang diinspeksi maupun pemanggilan firesignal Done ditempatkan di thread dispatch terpisah dari job yang dapat dibatalkan, karena beberapa executor dapat menjalankan listener inline. OFF/unload/watchdog tidak membatalkan thread handler Done itu di tengah proses. Script hanya memiliki dan melepas input down/hold-nya sendiri. Error dispatch/callback yang tertangkap membuat BLOCKED lengket, tidak tertimpa sukses semu dan tidak mencoba Done alternatif.
 - **Hasil:** setelah Done, menunggu ClipTok. Bila pemain menekan Done sendiri setelah solver, penutupan CutStation disertai Finish/ClipTok/kenaikan Cuts dapat mengunci progres tanpa mengirim Done script; perubahan Cuts saat cut masih aktif tetap dianggap sesi ambigu. Ini tidak menghasilkan penghitung Done script atau rating rekaan. Bila pembaca video tidak tersedia, WAIT_VIDEO memberi alasan modul, bukan mengulang solver/Done. Dialog Finish yang terbaca terbuka menghasilkan `WAIT_FINISH`, bukan Next atau return hasil apply palsu. Tanpa dialog yang dikenali, hasil yang tidak muncul selama 25 detik menghentikan loop. Setelah dialog terdeteksi selesai, waktu tunggu hasil dihitung ulang.
 - **Video:** jika `_press` tersedia, panggil `ClipTok._press("post")` sekali hanya ketika `ui().ready == true` dan belum posted. Bila API post tidak ada, WAIT_POST meminta Post asli game tanpa mengulang haircut. Tunggu `ui().posted == true`, kemudian beri 1.2 detik untuk hasil UI siap sebelum Next. Flag posted yang muncul dari tindakan pemain tidak menambah penghitung Post milik script. Post terkirim juga tidak dianggap sudah dikonfirmasi oleh UI.
 - **Next:** prioritas tombol `Next Customer` asli yang terlihat pada layar ClipTok/results ketika video sudah posted. Bila tidak ada, gunakan coordinator `nextCustomer` yang dibaca dari slot 2 `ClipTok._press`, **hanya setelah bentuk table/function valid**. Hasil ditutup lewat `_closeResults` asli. Untuk pemanggilan dari keadaan idle, probe Finish harus menunjukkan dialog tertutup. Slot/kode upvalue tidak pernah ditulis.
@@ -102,11 +140,13 @@ Tidak ada hook score, `getgc`, modifikasi upvalue, angka produk palsu, atau requ
 
 ### OFF, pergantian sesi, dan pemulihan
 
-- **OFF:** tidak mendispatch aksi baru dan melepas key/hold yang sedang dimiliki script. Ini tidak dapat membatalkan game/server yang mungkin sudah terpicu. Sesi yang masih sama dapat dilanjutkan bila tetap aman. Penutupan sesi, pergantian karakter/UI Done, atau perubahan Cuts sebelum Done membuat sesi lama tidak diteruskan ke pelanggan pengganti.
+- **OFF:** tidak mendispatch aksi baru dan melepas input milik script. Tetap mengonsumsi job selesai dan mengamati CutStation/Finish/ClipTok. Sesi yang sama dapat dilanjutkan, sedangkan sesi yang sudah teramati berakhir/berbeda dilepas tanpa Done lama. Penutupan normal setelah Done **tidak lagi** membuat block permanen. Catatan Done yang belum pasti tidak dilepas hanya dari kenaikan Cuts.
+- Pada kondisi idle tertutup yang diketahui sesudah Done, 1.2 detik state stabil melepaskan catatan kontrol, **bukan** receipt/hasil bintang. Jika Finish/video belum dapat dibaca, ON menunggu state yang pasti; error atau ketidakpastian operasi tidak diam-diam di-reset.
+- **Manual ON:** menghentikan dispatch Auto lalu mengaktifkan pembaca. Catatan sesi atau error Auto lama tidak menjadi larangan Manual. Operasi mutasi lokal/handler Done yang benar-benar belum selesai menghasilkan WAIT_AUTO_OPERATION dengan toggle tetap ON; marker lama dibersihkan sampai aman membaca.
 - Identitas ini tetap berbasis pengamatan client (karakter, UI, counter, transisi), **bukan ID sesi server terverifikasi**. Transisi yang sepenuhnya luput di antara tick tidak dapat dijamin terdeteksi.
 - Timeout/error ambigu tidak mengulang solver/Done/Post/Next. Coroutine lokal yang masih dimiliki script dibersihkan, tetapi efek game/server yang sudah dikirim tidak bisa ditarik kembali. Handler Done asli yang telah berjalan sengaja dibiarkan menyelesaikan alur game.
-- **BLOCKED:** salin laporan dulu, OFF, selesaikan/pastikan sesi game kosong, lalu **Rescan** dan ON. Rescan ditolak ketika sesi native, Finish, atau ClipTok yang dikenali masih terbuka. Jika probe dialog tidak tersedia, pengguna tetap perlu memastikan sendiri tidak ada proses tertinggal.
-- Re-execution membersihkan UI/koneksi lama dan memblokir sesi/request/video lama yang masih belum pasti. Hanya penghitung observasi dari engine native yang diwariskan; ledger/penghitung rating v3.0/v3.1 tidak diimpor.
+- **BLOCKED yang nyata:** salin laporan dulu, OFF, selesaikan/pastikan sesi game kosong, lalu **Rescan** dan ON untuk memulihkan Auto. Ini tidak dibutuhkan untuk siklus OFF/ON normal atau untuk memilih Manual baca-saja. Rescan ditolak ketika sesi native, Finish, atau ClipTok yang dikenali masih terbuka, maupun dispatch Done yang terlacak masih berjalan meski UI sudah tertutup. Jika probe dialog tidak tersedia, pengguna tetap perlu memastikan sendiri tidak ada proses tertinggal.
+- Re-execution membersihkan UI/koneksi lama dan memblokir sesi/request/video lama yang masih belum pasti, dengan pengecualian migrasi terjaga untuk false block OFF v3.3.0 yang dijelaskan di atas. Hanya penghitung observasi dari engine native yang diwariskan; ledger/penghitung rating v3.0/v3.1 tidak diimpor.
 - Unload memulihkan collision/WalkSpeed yang diubah script secara bersyarat, memutus koneksinya, dan menghapus UI panduan. Tidak mengklaim membatalkan transaksi/sesi server.
 
 ## Manual — satu toggle, tanpa lokasi tebakan
@@ -121,7 +161,7 @@ Buka **Manual → Manual Guide ON sebelum melayani**. Lo tetap menyambut pelangg
 - `GUIDING`: hanya mungkin secara kondisional dengan part pelanggan + panjang current/target yang valid. Label/titik menunjuk **part/centre**, **bukan bidang, batas fade, atau garis potong presisi**. Dua angka panjang saja tidak cukup untuk merekonstruksi geometri potongan.
 - Hijau berarti data yang terbaca sesuai target/harus dipertahankan; merah berarti konflik/terlalu pendek. Bukan jaminan seluruh haircut selesai atau lima bintang.
 
-Schema game aktual belum ditangkap. Kontrak adapter berikut adalah **provisional, dengan fixture tes buatan**, bukan temuan bahwa game mengekspos field-field itu:
+Laporan pengguna mengungkap tipe beberapa captured slots `autoPerfect`: slot 2 memiliki array `cut:number`, `d/dir/root:Vector3`, dan warna; slot 3 memuat field order seperti beard/dye/line/lineup/scalp. Namun **unit, orientasi, pemetaan strand ke part, dan batas target belum terverifikasi**; nama field bukan izin membuat bidang potong. Kontrak adapter deklaratif berikut tetap **provisional, dengan fixture tes buatan**, bukan temuan bahwa game mengekspos atribut-atribut itu:
 
 - Teks `OrderText`/`RequestText` di CutHUD, atau TextLabel terlihat dalam container Order/Request/Instructions/CustomerRequest/HaircutOrder/OrderDetails/StyleRequest/DesiredStyle/OrderText/RequestText/CustomerOrder/OrderLabel.
 - Atribut deklaratif `GuideRegion`/`HairRegion`/`Region`, `RequiredTool`/`TargetTool`, `RequiredGuard`/`TargetGuard`. `Tool`/`Guard` generik hanya dalam konteks order, bukan tool selector atau alat yang sedang di-equip.
@@ -132,7 +172,7 @@ Binding pelanggan: referensi ObjectValue Customer/ActiveCustomer/CustomerModel/C
 
 Warna alat: cyan Clippers, kuning Scissors, pink Razor, oranye Trimmer, ungu Sponge. Sponge tidak dianggap selesai hanya karena panjang cocok. Numeric part di dunia bisa memakai maksimal 24 Highlight dengan occlusion; viewport memakai proyeksi GUI/FOV, bukan klaim Highlight dapat dirender di dalam viewport. Maksimum 16 label terkelompok, plan 256 baris, poll 4 Hz, redraw 30 Hz. Occlusion seluruh geometri pada viewport **belum diselesaikan**. Kamera tidak diubah.
 
-Manual ON menahan input Anti AFK dan semua aksi ancillary shop/post/tip/drop, termasuk saat menunggu pelanggan. Memilih Auto Cut mematikan Manual dan boleh mengambil alih sesi aktif setelah solver siap. Sesi/request Auto yang belum pasti menolak perpindahan ke Manual. Manual OFF, HUD ditutup, target streaming out, respawn, atau unload membersihkan marker lama. UI native cadangan tetap menyediakan tepat satu toggle Manual.
+Manual ON menahan input Anti AFK dan semua aksi ancillary shop/post/tip/drop, termasuk saat menunggu pelanggan. Memilih Auto Cut mematikan Manual dan boleh mengambil alih sesi aktif setelah solver siap. Manual kini boleh mengambil alih baca-saja; hanya proses yang sungguh masih berjalan yang menunda pembacaan lewat WAIT_AUTO_OPERATION dengan toggle tetap ON. BLOCKED Auto tidak otomatis dihapus dan tidak lagi mengunci pilihan Manual. Manual OFF, HUD ditutup, target streaming out, respawn, atau unload membersihkan marker lama. UI native cadangan tetap menyediakan tepat satu toggle Manual.
 
 ## Laporan untuk menyelesaikan diagnosis live
 
@@ -140,7 +180,7 @@ Manual ON menahan input Anti AFK dan semua aksi ancillary shop/post/tip/drop, te
 
 - versi/engine, flag ON/OFF, status/alasan, umur tick Heartbeat dan error worker;
 - kelas module yang benar-benar tersedia, bentuk/tipe exports dan UI, kapabilitas executor;
-- flag active/UI/Done/ClipTok/Finish yang terakhir terbaca, state/quarantine modul opsional, konteks input/route Done dan Next, penghitung dan maksimal 40 transisi;
+- flag active/UI/Done/ClipTok/Finish yang terakhir terbaca, rekonsiliasi pause dan busy dispatch Done, state/quarantine modul opsional, konteks input/route Done dan Next, penghitung dan maksimal 40 transisi;
 - probe Manual read-only: baris yang terbaca, maksimal 60 node CutHUD dan 32 part pelanggan terikat, nama/tipe atribut yang belum dikenal (bukan nilainya);
 - bila native module sudah terikat dan executor mendukungnya: bentuk/tipe maksimal 24 captured slots dari **fungsi `autoPerfect` yang diketahui**, tanpa memanggil atau mengubah isi slot tersebut; executor bulk-only memakai indeks sparse 1–24, bukan menganggap daftar upvalue selalu rapat. Ini bahan pemetaan schema, bukan instruksi potong otomatis baru.
 
@@ -172,7 +212,7 @@ Kode komunitas berikut **dibaca, tidak dieksekusi**. Tidak satu pun merupakan AP
 
 ## Tes lokal yang dapat direproduksi
 
-Hasil terakhir: **compile lolos; 63 tes core Auto + 98 tes core Manual + 180 tes runtime mock = 341 lolos, 0 gagal**. Stress test core menjalankan 100 trace lifecycle deterministik × 180 langkah. **Bukan tes Roblox, server, executor sebenarnya, bentuk potongan, pembayaran, atau lima bintang.** Fixture native mengikuti profil publik; fixture Manual tetap buatan, bukan capture schema game.
+Hasil terakhir: **compile lolos; 79 tes core Auto + 101 tes core Manual + 195 tes runtime mock = 375 lolos, 0 gagal**. Stress test core menjalankan 100 trace lifecycle deterministik × 180 langkah. **Bukan tes Roblox, server, executor sebenarnya, bentuk potongan, pembayaran, atau lima bintang.** Fixture native mengikuti profil publik; fixture Manual tetap buatan, bukan capture schema game.
 
 ```bash
 python3 tests/run_barber_tests.py
@@ -186,4 +226,4 @@ LUAU_BIN=/path/to/luau LUAU_COMPILE_BIN=/path/to/luau-compile python3 tests/run_
 
 Runner mengenali build lokal `.cache/luau-0.748/`. Toolchain dapat dibangun dari [Luau 0.748](https://github.com/luau-lang/luau/tree/0.748) dengan `make config=release luau luau-compile`. Tidak memerlukan login Roblox, paket Python/npm, atau jaringan ketika tes berjalan. Toolchain, hasil riset mentah, dan harness gabungan berada di `.cache/` yang diabaikan Git.
 
-Runner meng-compile file yang dikirim, mengekstrak **core yang persis sama**, dan menjalankan script lengkap dalam mock Roblox/executor. Cakupan meliputi native solver/Done/post/Next, API hilang/nil/berubah, UI terlambat/tersembunyi, timeout, OFF/death/respawn/re-execution, callback/Activated Done yang yield/error, require video/Finish terisolasi (juga OFF/late completion), varian debug executor/false/sparse upvalue, guarded Return/keyup dan prompt hold/release, WAIT_DONE/manual completion tanpa submit ulang, interlock satu toggle, larangan raw haircut remotes, Manual tanpa marker perkiraan, proyeksi/occlusion/inset, pengaman belanja, HTTP fallback, dan cleanup. Kelulusan tes ini tidak boleh dipakai untuk mengatakan laporan pengguna sudah “clear”.
+Runner meng-compile file yang dikirim, mengekstrak **core yang persis sama**, dan menjalankan script lengkap dalam mock Roblox/executor. Cakupan meliputi native solver/Done/post/Next, API hilang/nil/berubah, UI terlambat/tersembunyi, timeout, OFF/death/respawn/re-execution, repro OFF/ON/Manual dari laporan v3.3.0, reply selesai selama OFF, 20 siklus mode/pause/result tambahan, migrasi false block yang terbatas, callback/Activated Done yang yield/error, require video/Finish terisolasi (juga OFF/late completion), varian debug executor/false/sparse upvalue, guarded Return/keyup dan prompt hold/release, WAIT_DONE/manual completion tanpa submit ulang, interlock satu toggle, larangan raw haircut remotes, Manual tanpa marker perkiraan, proyeksi/occlusion/inset, pengaman belanja, HTTP fallback, dan cleanup. Kelulusan tes ini tidak boleh dipakai untuk mengatakan laporan pengguna sudah “clear”.
