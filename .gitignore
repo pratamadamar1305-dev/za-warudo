@@ -1,0 +1,4 @@
+# Local research, toolchains, and generated test harnesses
+.cache/
+__pycache__/
+*.pyc
