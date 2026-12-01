@@ -810,6 +810,7 @@ local localPlayer = Players.LocalPlayer
 -- Compatibility shims.
 table.unpack = table.unpack or unpack
 local loadstring = loadstring or load
+local typeOf = typeof or type
 
 -- Guarantee a UI container that actually renders: some executors hand back a
 -- detached folder from gethui, which leaves the GUI invisible.
@@ -825,7 +826,7 @@ local function rendersUnderCoreGui(inst)
 end
 
 local realGethui = gethui
-if typeof(realGethui) == "function" and getgenv then
+if typeOf(realGethui) == "function" and getgenv then
 	getgenv().gethui = function()
 		local ok, h = pcall(realGethui)
 		if ok and h and rendersUnderCoreGui(h) then
@@ -845,7 +846,108 @@ local function uiParent()
 	return CoreGui
 end
 
--- On-screen error reporter so failures are never silent.
+local function guiCount()
+	local n = 0
+	for _, c in ipairs(CoreGui:GetChildren()) do
+		if c:IsA("ScreenGui") then
+			n = n + 1
+		end
+	end
+	local ok, h = pcall(function()
+		return gethui()
+	end)
+	if ok and h and h ~= CoreGui then
+		for _, c in ipairs(h:GetChildren()) do
+			if c:IsA("ScreenGui") then
+				n = n + 1
+			end
+		end
+	end
+	return n
+end
+
+-- Some executors leave Rayfield's window created but fully transparent / hidden.
+local function forceRayfieldVisible()
+	local containers = { CoreGui }
+	local ok, h = pcall(function()
+		return gethui()
+	end)
+	if ok and h and h ~= CoreGui then
+		containers[#containers + 1] = h
+	end
+	for _, c in ipairs(containers) do
+		local kids = c:GetChildren()
+		for _, child in ipairs(kids) do
+			if child:IsA("ScreenGui") then
+				local main = child:FindFirstChild("Main")
+				if main and main:FindFirstChild("Topbar") then
+					pcall(function()
+						child.Enabled = true
+						main.Visible = true
+						main.BackgroundTransparency = 0
+						local topbar = main:FindFirstChild("Topbar")
+						if topbar then
+							topbar.Visible = true
+							topbar.BackgroundTransparency = 0
+							local title = topbar:FindFirstChild("Title")
+							if title then
+								title.TextTransparency = 0
+							end
+						end
+						local elements = main:FindFirstChild("Elements")
+						if elements then
+							elements.Visible = true
+						end
+						local tablist = main:FindFirstChild("TabList")
+						if tablist then
+							tablist.Visible = true
+						end
+						local loading = main:FindFirstChild("LoadingFrame")
+						if loading then
+							loading.Visible = false
+						end
+					end)
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- Cheap on-screen status line so a silent boot is impossible.
+local statusLabel
+local statusGui
+local function setStatus(text)
+	pcall(function()
+		if not statusGui then
+			statusGui = Instance.new("ScreenGui")
+			statusGui.Name = "ChessBloxStatus"
+			statusGui.ResetOnSpawn = false
+			statusGui.Parent = uiParent()
+			local frame = Instance.new("Frame")
+			frame.Position = UDim2.new(0, 12, 0, 12)
+			frame.Size = UDim2.new(0, 300, 0, 34)
+			frame.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+			frame.BorderSizePixel = 0
+			frame.Parent = statusGui
+			statusLabel = Instance.new("TextLabel")
+			statusLabel.Position = UDim2.new(0, 8, 0, 4)
+			statusLabel.Size = UDim2.new(1, -16, 1, -8)
+			statusLabel.BackgroundTransparency = 1
+			statusLabel.TextColor3 = Color3.fromRGB(140, 240, 170)
+			statusLabel.Font = Enum.Font.GothamBold
+			statusLabel.TextSize = 13
+			statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+			statusLabel.TextYAlignment = Enum.TextYAlignment.Top
+			statusLabel.TextWrapped = true
+			statusLabel.Text = ""
+			statusLabel.Parent = frame
+		end
+		statusLabel.Text = tostring(text)
+	end)
+end
+
 local function showError(msg)
 	pcall(function()
 		local gui = Instance.new("ScreenGui")
@@ -1060,7 +1162,7 @@ function Game.init()
 end
 
 local function readFENFromValue(v)
-	if typeof(v) == "Instance" and v:IsA("StringValue") then
+	if typeOf(v) == "Instance" and v:IsA("StringValue") then
 		if type(v.Value) == "string" and v.Value:find("/") then
 			return v.Value
 		end
@@ -1187,7 +1289,7 @@ function Game._detectPlayerSide()
 				end)
 				if ok and type(res) == "table" then
 					local function nameOf(v)
-						if typeof(v) == "Instance" then
+						if typeOf(v) == "Instance" then
 							return v.Value
 						end
 						return v
@@ -1466,39 +1568,81 @@ local function analyzePosition(fen, depth, timeLimit, multiPv)
 end
 
 -- Rayfield loader.
-local function fetchBody(url)
-	local ok, res = pcall(function()
-		return requestFn({ Url = url, Method = "GET" })
+local function coreNotify(title, text)
+	pcall(function()
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = title,
+			Text = text,
+			Duration = 6,
+		})
 	end)
-	if ok and res then
-		local body = res.Body or res.body
-		if type(body) == "string" and #body > 0 then
-			return body
+end
+
+-- Fetch with a hard wall-clock cap so a hung request can never freeze the script.
+local function fetchBody(url, cap)
+	local result = nil
+	local done = false
+	task.spawn(function()
+		local ok, res = pcall(function()
+			return requestFn({ Url = url, Method = "GET" })
+		end)
+		if ok and res then
+			local body = res.Body or res.body
+			if type(body) == "string" and #body > 0 then
+				result = body
+			end
 		end
-	end
-	local ok2, body2 = pcall(function()
-		return game:HttpGet(url)
+		if not result then
+			local ok2, body2 = pcall(function()
+				return game:HttpGet(url)
+			end)
+			if ok2 and type(body2) == "string" and #body2 > 0 then
+				result = body2
+			end
+		end
+		done = true
 	end)
-	if ok2 and type(body2) == "string" and #body2 > 0 then
-		return body2
+	local t0 = clock()
+	while not done and clock() - t0 < (cap or 8) do
+		task.wait(0.1)
 	end
-	return nil
+	return result
 end
 
 local function loadRayfield()
-	local body = fetchBody("https://sirius.menu/rayfield")
+	local body = fetchBody("https://sirius.menu/rayfield", 8)
 	if not body then
-		return nil
+		return nil, "fetch failed"
 	end
 	local fn, err = loadstring(body)
 	if not fn then
-		return nil
+		return nil, "compile failed: " .. tostring(err)
 	end
 	local ok2, lib = pcall(fn)
-	if not ok2 or type(lib) ~= "table" then
-		return nil
+	if not ok2 then
+		return nil, "init failed: " .. tostring(lib)
 	end
-	return lib
+	if type(lib) ~= "table" then
+		return nil, "no library"
+	end
+	return lib, nil
+end
+
+-- CreateWindow runs task.wait() while it tweens in, so it must live on its own thread.
+local function openRayfieldWindow(R, opts)
+	local out = nil
+	local done = false
+	task.spawn(function()
+		pcall(function()
+			out = R:CreateWindow(opts)
+		end)
+		done = true
+	end)
+	local t0 = clock()
+	while not done and clock() - t0 < 10 do
+		task.wait(0.1)
+	end
+	return out
 end
 
 -- UI backend wrappers. Both expose the same primitives.
@@ -1510,7 +1654,7 @@ local function buildRayfieldR(Rayfield)
 		end)
 	end
 	R.window = function(opts)
-		return Rayfield:CreateWindow({
+		return openRayfieldWindow(Rayfield, {
 			Name = (opts and opts.name) or "ChessBlox",
 			Icon = 0,
 			LoadingTitle = "ChessBlox",
@@ -2290,27 +2434,29 @@ end
 -- Match automation.
 local function startMatchAutomation()
 	task.spawn(function()
-	while true do
-		task.wait(4)
-		if settings.autoRematch then
-			Game.callRemote({ "rematch" }, {})
-		end
-		if settings.autoAccept then
-			Game.callRemote({ "accept" }, {})
-		end
-		if settings.offerDraw then
-			Game.callRemote({ "draw" }, {})
-		end
-		if settings.antiAfk and math.random(1, 90) == 1 then
+		while true do
 			pcall(function()
-				local char = localPlayer.Character
-				local hum = char and char:FindFirstChildOfClass("Humanoid")
-				if hum then
-					hum:MoveTo(char:GetPivot().Position)
+				if settings.autoRematch then
+					Game.callRemote({ "rematch" }, {})
+				end
+				if settings.autoAccept then
+					Game.callRemote({ "accept" }, {})
+				end
+				if settings.offerDraw then
+					Game.callRemote({ "draw" }, {})
+				end
+				if settings.antiAfk and math.random(1, 90) == 1 then
+					pcall(function()
+						local char = localPlayer.Character
+						local hum = char and char:FindFirstChildOfClass("Humanoid")
+						if hum then
+							hum:MoveTo(char:GetPivot().Position)
+						end
+					end)
 				end
 			end)
+			pcall(task.wait, 4)
 		end
-	end
 	end)
 end
 
@@ -2449,33 +2595,64 @@ end
 -- Boot.
 local sideLabel
 local bootOk, bootErr = pcall(function()
-Game.init()
-Game.buildFenMethods()
-Game.buildMoveMethods()
-loadConfig()
-startMatchAutomation()
+	setStatus("ChessBlox: starting...")
+	coreNotify("ChessBlox", "loading...")
+	Game.init()
+	setStatus("ChessBlox: game adapter ok")
+	Game.buildFenMethods()
+	Game.buildMoveMethods()
+	loadConfig()
+	startMatchAutomation()
 
-local prevDisableRequests = nil
-if getgenv then
-	pcall(function()
-		prevDisableRequests = getgenv().DISABLE_RAYFIELD_REQUESTS
-		getgenv().DISABLE_RAYFIELD_REQUESTS = true
-	end)
-end
-local Rayfield = loadRayfield()
-if getgenv then
-	pcall(function()
-		getgenv().DISABLE_RAYFIELD_REQUESTS = prevDisableRequests
-	end)
-end
+	local prevDisableRequests, prevAnalytics = nil, nil
+	if getgenv then
+		pcall(function()
+			prevDisableRequests = getgenv().DISABLE_RAYFIELD_REQUESTS
+			prevAnalytics = getgenv().RAYFIELD_ANALYTICS
+			getgenv().DISABLE_RAYFIELD_REQUESTS = true
+			getgenv().RAYFIELD_ANALYTICS = false
+		end)
+	end
+	setStatus("ChessBlox: fetching Rayfield...")
+	local Rayfield, rayfieldErr = loadRayfield()
+	if getgenv then
+		pcall(function()
+			getgenv().DISABLE_RAYFIELD_REQUESTS = prevDisableRequests
+			getgenv().RAYFIELD_ANALYTICS = prevAnalytics
+		end)
+	end
+	setStatus(Rayfield and "ChessBlox: Rayfield fetched" or ("ChessBlox: Rayfield failed - " .. tostring(rayfieldErr)))
 
-if Rayfield then
-	sideLabel = buildUi(buildRayfieldR(Rayfield))
-	notify("ChessBlox", "Rayfield UI loaded")
-else
-	sideLabel = buildUi(buildCustomR())
-	notify("ChessBlox", "Rayfield unavailable, fallback UI loaded")
-end
+	if Rayfield then
+		local before = guiCount()
+		local okUi, errUi = pcall(function()
+			sideLabel = buildUi(buildRayfieldR(Rayfield))
+		end)
+		if not okUi then
+			Rayfield, rayfieldErr = nil, "UI build failed: " .. tostring(errUi)
+		elseif guiCount() == before then
+			Rayfield, rayfieldErr = nil, "window not created"
+		else
+			forceRayfieldVisible()
+		end
+	end
+
+	if Rayfield then
+		setStatus("ChessBlox: Rayfield UI ready")
+		notify("ChessBlox", "Rayfield UI loaded")
+	else
+		coreNotify("ChessBlox", "Rayfield unavailable: " .. tostring(rayfieldErr))
+		local okFb, errFb = pcall(function()
+			sideLabel = buildUi(buildCustomR())
+		end)
+		if okFb then
+			setStatus("ChessBlox: fallback UI ready")
+			notify("ChessBlox", "fallback UI loaded")
+		else
+			error("fallback UI failed: " .. tostring(errFb))
+		end
+	end
+end)
 
 local lastVisualUpdate = 0
 RunService.RenderStepped:Connect(function()
@@ -2509,7 +2686,6 @@ UserInputService.InputBegan:Connect(function(input, gpe)
 			end)
 		end
 	end
-end)
 end)
 if not bootOk then
 	showError(bootErr)
