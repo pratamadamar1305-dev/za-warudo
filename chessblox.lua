@@ -1,5 +1,5 @@
 -- ChessBlox
--- Byte executor. Rayfield UI + highest-Stockfish engine (Lichess cloud eval / Stockfish.online / built-in).
+-- Byte executor. Built-in UI + highest-Stockfish engine (Lichess cloud eval / Stockfish.online / built-in).
 
 -- ENGINE_START
 local Engine = {}
@@ -811,6 +811,15 @@ local localPlayer = Players.LocalPlayer
 table.unpack = table.unpack or unpack
 local loadstring = loadstring or load
 local typeOf = typeof or type
+local clamp = math.clamp or function(v, lo, hi)
+	if v < lo then
+		return lo
+	end
+	if v > hi then
+		return hi
+	end
+	return v
+end
 
 -- Guarantee a UI container that actually renders: some executors hand back a
 -- detached folder from gethui, which leaves the GUI invisible.
@@ -846,74 +855,6 @@ local function uiParent()
 	return CoreGui
 end
 
-local function guiCount()
-	local n = 0
-	for _, c in ipairs(CoreGui:GetChildren()) do
-		if c:IsA("ScreenGui") then
-			n = n + 1
-		end
-	end
-	local ok, h = pcall(function()
-		return gethui()
-	end)
-	if ok and h and h ~= CoreGui then
-		for _, c in ipairs(h:GetChildren()) do
-			if c:IsA("ScreenGui") then
-				n = n + 1
-			end
-		end
-	end
-	return n
-end
-
--- Some executors leave Rayfield's window created but fully transparent / hidden.
-local function forceRayfieldVisible()
-	local containers = { CoreGui }
-	local ok, h = pcall(function()
-		return gethui()
-	end)
-	if ok and h and h ~= CoreGui then
-		containers[#containers + 1] = h
-	end
-	for _, c in ipairs(containers) do
-		local kids = c:GetChildren()
-		for _, child in ipairs(kids) do
-			if child:IsA("ScreenGui") then
-				local main = child:FindFirstChild("Main")
-				if main and main:FindFirstChild("Topbar") then
-					pcall(function()
-						child.Enabled = true
-						main.Visible = true
-						main.BackgroundTransparency = 0
-						local topbar = main:FindFirstChild("Topbar")
-						if topbar then
-							topbar.Visible = true
-							topbar.BackgroundTransparency = 0
-							local title = topbar:FindFirstChild("Title")
-							if title then
-								title.TextTransparency = 0
-							end
-						end
-						local elements = main:FindFirstChild("Elements")
-						if elements then
-							elements.Visible = true
-						end
-						local tablist = main:FindFirstChild("TabList")
-						if tablist then
-							tablist.Visible = true
-						end
-						local loading = main:FindFirstChild("LoadingFrame")
-						if loading then
-							loading.Visible = false
-						end
-					end)
-					return true
-				end
-			end
-		end
-	end
-	return false
-end
 
 -- Cheap on-screen status line so a silent boot is impossible.
 local statusLabel
@@ -1004,12 +945,6 @@ local function collectDescendants(root, maxDepth)
 	return out
 end
 
-local function optionValue(v)
-	if type(v) == "table" then
-		return v[1]
-	end
-	return v
-end
 
 -- Online engine providers (highest Stockfish first).
 local Online = {}
@@ -1567,7 +1502,7 @@ local function analyzePosition(fen, depth, timeLimit, multiPv)
 	return Engine.analyze(fen, depth, timeLimit, multiPv)
 end
 
--- Rayfield loader.
+-- Toast notification helper.
 local function coreNotify(title, text)
 	pcall(function()
 		game:GetService("StarterGui"):SetCore("SendNotification", {
@@ -1578,361 +1513,446 @@ local function coreNotify(title, text)
 	end)
 end
 
--- Fetch with a hard wall-clock cap so a hung request can never freeze the script.
-local function fetchBody(url, cap)
-	local result = nil
-	local done = false
-	task.spawn(function()
-		local ok, res = pcall(function()
-			return requestFn({ Url = url, Method = "GET" })
-		end)
-		if ok and res then
-			local body = res.Body or res.body
-			if type(body) == "string" and #body > 0 then
-				result = body
-			end
-		end
-		if not result then
-			local ok2, body2 = pcall(function()
-				return game:HttpGet(url)
-			end)
-			if ok2 and type(body2) == "string" and #body2 > 0 then
-				result = body2
-			end
-		end
-		done = true
-	end)
-	local t0 = clock()
-	while not done and clock() - t0 < (cap or 8) do
-		task.wait(0.1)
-	end
-	return result
-end
 
-local function loadRayfield()
-	local body = fetchBody("https://sirius.menu/rayfield", 8)
-	if not body then
-		return nil, "fetch failed"
-	end
-	local fn, err = loadstring(body)
-	if not fn then
-		return nil, "compile failed: " .. tostring(err)
-	end
-	local ok2, lib = pcall(fn)
-	if not ok2 then
-		return nil, "init failed: " .. tostring(lib)
-	end
-	if type(lib) ~= "table" then
-		return nil, "no library"
-	end
-	return lib, nil
-end
+-- Built-in UI backend: draggable tabbed panel, no external library.
+local UI_W, UI_H = 560, 430
+local ACCENT = Color3.fromRGB(96, 165, 250)
+local PANEL_BG = Color3.fromRGB(18, 18, 24)
+local PANEL_TOP = Color3.fromRGB(30, 30, 40)
+local TAB_BG = Color3.fromRGB(24, 24, 32)
+local BTN_BG = Color3.fromRGB(44, 44, 58)
+local TEXT_MAIN = Color3.fromRGB(232, 232, 240)
+local TEXT_DIM = Color3.fromRGB(158, 163, 178)
 
--- CreateWindow runs task.wait() while it tweens in, so it must live on its own thread.
-local function openRayfieldWindow(R, opts)
-	local out = nil
-	local done = false
-	task.spawn(function()
-		pcall(function()
-			out = R:CreateWindow(opts)
-		end)
-		done = true
-	end)
-	local t0 = clock()
-	while not done and clock() - t0 < 10 do
-		task.wait(0.1)
-	end
-	return out
-end
-
--- UI backend wrappers. Both expose the same primitives.
-local function buildRayfieldR(Rayfield)
-	local R = {}
-	R.notify = function(title, content)
-		pcall(function()
-			Rayfield:Notify({ Title = title, Content = content, Duration = 4 })
-		end)
-	end
-	R.window = function(opts)
-		return openRayfieldWindow(Rayfield, {
-			Name = (opts and opts.name) or "ChessBlox",
-			Icon = 0,
-			LoadingTitle = "ChessBlox",
-			LoadingSubtitle = "Byte",
-			Theme = "Default",
-			DisableRayfieldPrompts = true,
-			DisableBuildWarnings = true,
-			ConfigurationSaving = { Enabled = false, FileName = "ChessBlox" },
-			Discord = { Enabled = false },
-			KeySystem = false,
-		})
-	end
-	R.tab = function(window, name)
-		return window:CreateTab(name, 0)
-	end
-	R.toggle = function(tab, o)
-		tab:CreateToggle({
-			Name = o.name,
-			CurrentValue = o.value,
-			Flag = o.name,
-			Callback = o.callback,
-		})
-		return { get = function()
-			return o.value
-		end }
-	end
-	R.slider = function(tab, o)
-		tab:CreateSlider({
-			Name = o.name,
-			Range = { o.min, o.max },
-			Increment = o.increment or 0.1,
-			Suffix = o.suffix or "",
-			CurrentValue = o.value,
-			Flag = o.name,
-			Callback = o.callback,
-		})
-		return { get = function()
-			return o.value
-		end }
-	end
-	R.dropdown = function(tab, o)
-		tab:CreateDropdown({
-			Name = o.name,
-			Options = o.options,
-			CurrentOption = o.value,
-			Flag = o.name,
-			Callback = function(v)
-				o.callback(optionValue(v))
-			end,
-		})
-		return { get = function()
-			return o.value
-		end }
-	end
-	R.button = function(tab, o)
-		tab:CreateButton({ Name = o.name, Callback = o.callback })
-		return {}
-	end
-	R.input = function(tab, o)
-		local handle = tab:CreateInput({
-			Name = o.name,
-			PlaceholderText = o.placeholder or "",
-			CurrentValue = o.value or "",
-			RemoveTextAfterFocusLost = false,
-			Flag = o.name,
-			Callback = o.callback,
-		})
-		return {
-			getText = function()
-				return handle.CurrentValue
-			end,
-			setText = function(t)
-				handle:Set(t)
-			end,
-		}
-	end
-	R.label = function(tab, text)
-		local handle = tab:CreateLabel(text)
-		return {
-			setText = function(t)
-				pcall(function()
-					handle:Set(t)
-				end)
-			end,
-		}
-	end
-	return R
-end
-
--- Minimal fallback backend (used only if Rayfield cannot be fetched).
 local function buildCustomR()
 	local gui = Instance.new("ScreenGui")
 	gui.Name = "ChessBloxUi"
 	gui.ResetOnSpawn = false
 	gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 	gui.Parent = uiParent()
 
 	local main = Instance.new("Frame")
+	main.Name = "Panel"
 	main.AnchorPoint = Vector2.new(0.5, 0.5)
 	main.Position = UDim2.new(0.5, 0, 0.5, 0)
-	main.Size = UDim2.new(0, 540, 0, 400)
-	main.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+	main.Size = UDim2.new(0, UI_W, 0, UI_H)
+	main.BackgroundColor3 = PANEL_BG
 	main.BorderSizePixel = 0
+	main.ClipsDescendants = true
+	main.Active = true
 	main.Parent = gui
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 8)
-	corner.Parent = main
+	local mainCorner = Instance.new("UICorner")
+	mainCorner.CornerRadius = UDim.new(0, 10)
+	mainCorner.Parent = main
+	local mainStroke = Instance.new("UIStroke")
+	mainStroke.Color = Color3.fromRGB(64, 64, 86)
+	mainStroke.Thickness = 1
+	mainStroke.Parent = main
+
+	local top = Instance.new("Frame")
+	top.Name = "Topbar"
+	top.Size = UDim2.new(1, 0, 0, 34)
+	top.BackgroundColor3 = PANEL_TOP
+	top.BorderSizePixel = 0
+	top.Parent = main
+	local topCorner = Instance.new("UICorner")
+	topCorner.CornerRadius = UDim.new(0, 10)
+	topCorner.Parent = top
 
 	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, 0, 0, 30)
-	title.BackgroundColor3 = Color3.fromRGB(30, 30, 38)
-	title.BorderSizePixel = 0
+	title.Position = UDim2.new(0, 12, 0, 0)
+	title.Size = UDim2.new(1, -90, 1, 0)
+	title.BackgroundTransparency = 1
 	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.TextColor3 = Color3.fromRGB(235, 235, 240)
+	title.TextColor3 = TEXT_MAIN
 	title.Font = Enum.Font.GothamBold
 	title.TextSize = 14
-	title.Text = "  ChessBlox"
-	title.Parent = main
+	title.Text = "ChessBlox"
+	title.Parent = top
 
-	local scroll = Instance.new("ScrollingFrame")
-	scroll.Position = UDim2.new(0, 0, 0, 30)
-	scroll.Size = UDim2.new(1, 0, 1, -30)
-	scroll.BackgroundTransparency = 1
-	scroll.BorderSizePixel = 0
-	scroll.ScrollBarThickness = 4
-	scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-	scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-	scroll.Parent = main
-	local layout = Instance.new("UIListLayout")
-	layout.Padding = UDim.new(0, 4)
-	layout.SortOrder = Enum.SortOrder.LayoutOrder
-	layout.Parent = scroll
-	local pad = Instance.new("UIPadding")
-	pad.PaddingLeft = UDim.new(0, 8)
-	pad.PaddingRight = UDim.new(0, 8)
-	pad.PaddingTop = UDim.new(0, 6)
-	pad.Parent = scroll
+	local hideBtn = Instance.new("TextButton")
+	hideBtn.Name = "Hide"
+	hideBtn.AnchorPoint = Vector2.new(1, 0.5)
+	hideBtn.Position = UDim2.new(1, -8, 0.5, 0)
+	hideBtn.Size = UDim2.new(0, 28, 0, 24)
+	hideBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 78)
+	hideBtn.BorderSizePixel = 0
+	hideBtn.TextColor3 = TEXT_MAIN
+	hideBtn.Font = Enum.Font.GothamBold
+	hideBtn.TextSize = 13
+	hideBtn.Text = "X"
+	hideBtn.Parent = top
+	local hideCorner = Instance.new("UICorner")
+	hideCorner.CornerRadius = UDim.new(0, 6)
+	hideCorner.Parent = hideBtn
 
-	local notifyLabel = Instance.new("TextLabel")
-	notifyLabel.AnchorPoint = Vector2.new(0.5, 1)
-	notifyLabel.Position = UDim2.new(0.5, 0, 1, -6)
-	notifyLabel.Size = UDim2.new(0, 420, 0, 20)
-	notifyLabel.BackgroundTransparency = 1
-	notifyLabel.TextColor3 = Color3.fromRGB(120, 220, 150)
-	notifyLabel.Font = Enum.Font.GothamBold
-	notifyLabel.TextSize = 13
-	notifyLabel.Text = ""
-	notifyLabel.TextTransparency = 1
-	notifyLabel.Parent = gui
+	local tabBar = Instance.new("Frame")
+	tabBar.Name = "Tabs"
+	tabBar.Position = UDim2.new(0, 0, 0, 34)
+	tabBar.Size = UDim2.new(1, 0, 0, 30)
+	tabBar.BackgroundColor3 = TAB_BG
+	tabBar.BorderSizePixel = 0
+	tabBar.Parent = main
+	local tabLayout = Instance.new("UIListLayout")
+	tabLayout.FillDirection = Enum.FillDirection.Horizontal
+	tabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	tabLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	tabLayout.Padding = UDim.new(0, 3)
+	tabLayout.Parent = tabBar
+	local tabPad = Instance.new("UIPadding")
+	tabPad.PaddingLeft = UDim.new(0, 6)
+	tabPad.PaddingRight = UDim.new(0, 6)
+	tabPad.Parent = tabBar
 
-	local function add(inst)
-		inst.Parent = scroll
+	local content = Instance.new("Frame")
+	content.Name = "Content"
+	content.Position = UDim2.new(0, 0, 0, 64)
+	content.Size = UDim2.new(1, 0, 1, -64)
+	content.BackgroundTransparency = 1
+	content.BorderSizePixel = 0
+	content.Parent = main
+
+	local toast = Instance.new("TextLabel")
+	toast.Name = "Toast"
+	toast.AnchorPoint = Vector2.new(0.5, 1)
+	toast.Position = UDim2.new(0.5, 0, 1, -8)
+	toast.Size = UDim2.new(1, -24, 0, 20)
+	toast.BackgroundTransparency = 1
+	toast.TextColor3 = Color3.fromRGB(140, 235, 170)
+	toast.Font = Enum.Font.GothamBold
+	toast.TextSize = 12
+	toast.Text = ""
+	toast.TextTransparency = 1
+	toast.ZIndex = 6
+	toast.Parent = main
+
+	local showBtn = Instance.new("TextButton")
+	showBtn.Name = "ShowButton"
+	showBtn.AnchorPoint = Vector2.new(0, 1)
+	showBtn.Position = UDim2.new(0, 14, 1, -14)
+	showBtn.Size = UDim2.new(0, 104, 0, 36)
+	showBtn.BackgroundColor3 = ACCENT
+	showBtn.BorderSizePixel = 0
+	showBtn.TextColor3 = Color3.fromRGB(12, 12, 16)
+	showBtn.Font = Enum.Font.GothamBold
+	showBtn.TextSize = 13
+	showBtn.Text = "ChessBlox"
+	showBtn.Visible = false
+	showBtn.ZIndex = 7
+	showBtn.Parent = gui
+	local showCorner = Instance.new("UICorner")
+	showCorner.CornerRadius = UDim.new(0, 18)
+	showCorner.Parent = showBtn
+
+	local dropPopup = Instance.new("Frame")
+	dropPopup.Name = "Dropdown"
+	dropPopup.AnchorPoint = Vector2.new(0, 1)
+	dropPopup.Position = UDim2.new(0, 10, 1, -10)
+	dropPopup.Size = UDim2.new(0, 200, 0, 0)
+	dropPopup.AutomaticSize = Enum.AutomaticSize.Y
+	dropPopup.BackgroundColor3 = Color3.fromRGB(28, 28, 38)
+	dropPopup.BorderSizePixel = 0
+	dropPopup.Visible = false
+	dropPopup.ZIndex = 8
+	dropPopup.Parent = main
+	local dropCorner = Instance.new("UICorner")
+	dropCorner.CornerRadius = UDim.new(0, 8)
+	dropCorner.Parent = dropPopup
+	local dropLayout = Instance.new("UIListLayout")
+	dropLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	dropLayout.Padding = UDim.new(0, 2)
+	dropLayout.Parent = dropPopup
+	local dropPad = Instance.new("UIPadding")
+	dropPad.PaddingLeft = UDim.new(0, 4)
+	dropPad.PaddingRight = UDim.new(0, 4)
+	dropPad.PaddingTop = UDim.new(0, 4)
+	dropPad.PaddingBottom = UDim.new(0, 4)
+	dropPad.Parent = dropPopup
+
+	local pageList, tabButtons, pageOrders = {}, {}, {}
+	local selected = nil
+	local visible = true
+	local toastToken = 0
+	local dragSlider = nil
+
+	local function addRow(page, inst)
+		local n = (pageOrders[page] or 0) + 1
+		pageOrders[page] = n
+		inst.LayoutOrder = n
+		inst.Parent = page
 		return inst
 	end
 
+	local function parentOf(tab)
+		if type(tab) == "table" and tab.container then
+			return tab.container
+		end
+		return pageList[selected]
+	end
+
+	local function newPage(name)
+		local scroll = Instance.new("ScrollingFrame")
+		scroll.Name = name
+		scroll.Size = UDim2.new(1, 0, 1, 0)
+		scroll.BackgroundTransparency = 1
+		scroll.BorderSizePixel = 0
+		scroll.ScrollBarThickness = 4
+		scroll.ScrollBarImageColor3 = Color3.fromRGB(110, 110, 140)
+		scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+		scroll.Visible = false
+		scroll.Parent = content
+		local layout = Instance.new("UIListLayout")
+		layout.Padding = UDim.new(0, 6)
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Parent = scroll
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 10)
+		pad.PaddingRight = UDim.new(0, 10)
+		pad.PaddingTop = UDim.new(0, 8)
+		pad.PaddingBottom = UDim.new(0, 8)
+		pad.Parent = scroll
+		return scroll
+	end
+
+	local function select(name)
+		selected = name
+		for n, pg in pairs(pageList) do
+			pg.Visible = (n == name)
+		end
+		for n, btn in pairs(tabButtons) do
+			local on = (n == name)
+			btn.BackgroundColor3 = on and ACCENT or TAB_BG
+			btn.TextColor3 = on and Color3.fromRGB(12, 12, 16) or TEXT_DIM
+		end
+	end
+
+	local function closeDrop()
+		dropPopup.Visible = false
+	end
+
 	local R = {}
+
 	R.notify = function(titleText, content)
-		notifyLabel.Text = tostring(titleText) .. ": " .. tostring(content)
-		notifyLabel.TextTransparency = 0
-		task.delay(3, function()
-			notifyLabel.TextTransparency = 1
+		toastToken = toastToken + 1
+		local tok = toastToken
+		toast.Text = tostring(titleText) .. ": " .. tostring(content)
+		toast.TextTransparency = 0
+		task.delay(2.5, function()
+			if tok == toastToken then
+				toast.TextTransparency = 1
+			end
 		end)
 	end
+
 	R.window = function()
 		return {}
 	end
+
 	R.tab = function(_, name)
-		local header = Instance.new("TextLabel")
-		header.Size = UDim2.new(1, 0, 0, 22)
-		header.BackgroundTransparency = 1
-		header.TextXAlignment = Enum.TextXAlignment.Left
-		header.TextColor3 = Color3.fromRGB(120, 180, 255)
-		header.Font = Enum.Font.GothamBold
-		header.TextSize = 13
-		header.Text = name
-		add(header)
-		return {}
+		local page = newPage(name)
+		pageList[name] = page
+		local btn = Instance.new("TextButton")
+		btn.Name = name
+		btn.Size = UDim2.new(0, math.max(62, #tostring(name) * 7 + 20), 1, 0)
+		btn.BackgroundColor3 = TAB_BG
+		btn.BorderSizePixel = 0
+		btn.TextColor3 = TEXT_DIM
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = 12
+		btn.Text = tostring(name)
+		btn.LayoutOrder = #tabButtons + 1
+		btn.Parent = tabBar
+		tabButtons[name] = btn
+		btn.MouseButton1Click:Connect(function()
+			select(name)
+		end)
+		if not selected then
+			select(name)
+		end
+		return { container = page }
 	end
-	R.label = function(_, text)
+
+	R.label = function(tab, text)
 		local l = Instance.new("TextLabel")
-		l.Size = UDim2.new(1, 0, 0, 16)
+		l.Size = UDim2.new(1, 0, 0, 0)
+		l.AutomaticSize = Enum.AutomaticSize.Y
 		l.BackgroundTransparency = 1
 		l.TextXAlignment = Enum.TextXAlignment.Left
-		l.TextColor3 = Color3.fromRGB(215, 215, 224)
+		l.TextYAlignment = Enum.TextYAlignment.Top
+		l.TextColor3 = TEXT_MAIN
 		l.Font = Enum.Font.Gotham
-		l.TextSize = 12
-		l.Text = text
-		add(l)
+		l.TextSize = 13
+		l.TextWrapped = true
+		l.Text = tostring(text)
+		addRow(parentOf(tab), l)
 		return { setText = function(t)
-			l.Text = t
+			l.Text = tostring(t)
 		end }
 	end
-	R.button = function(_, o)
+
+	R.button = function(tab, o)
 		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(1, 0, 0, 30)
-		b.BackgroundColor3 = Color3.fromRGB(45, 45, 58)
+		b.Size = UDim2.new(1, 0, 0, 34)
+		b.BackgroundColor3 = BTN_BG
 		b.BorderSizePixel = 0
-		b.TextColor3 = Color3.fromRGB(235, 235, 240)
+		b.TextColor3 = TEXT_MAIN
 		b.Font = Enum.Font.Gotham
 		b.TextSize = 13
-		b.Text = o.name
-		add(b)
-		b.MouseButton1Click:Connect(o.callback)
+		b.Text = tostring(o.name)
+		addRow(parentOf(tab), b)
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 6)
+		c.Parent = b
+		b.MouseButton1Click:Connect(function()
+			local ok, err = pcall(o.callback)
+			if not ok then
+				R.notify("ChessBlox", "error: " .. tostring(err))
+			end
+		end)
 		return {}
 	end
-	R.toggle = function(_, o)
-		local value = o.value
-		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(1, 0, 0, 30)
-		b.BackgroundColor3 = value and Color3.fromRGB(50, 110, 160) or Color3.fromRGB(45, 45, 58)
-		b.BorderSizePixel = 0
-		b.TextColor3 = Color3.fromRGB(235, 235, 240)
-		b.Font = Enum.Font.Gotham
-		b.TextSize = 13
-		b.Text = o.name .. ": " .. (value and "ON" or "OFF")
-		add(b)
-		b.MouseButton1Click:Connect(function()
+
+	R.toggle = function(tab, o)
+		local value = o.value and true or false
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 34)
+		row.BackgroundTransparency = 1
+		addRow(parentOf(tab), row)
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -76, 1, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = TEXT_MAIN
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.Text = tostring(o.name)
+		lbl.Parent = row
+		local sw = Instance.new("TextButton")
+		sw.AnchorPoint = Vector2.new(1, 0.5)
+		sw.Position = UDim2.new(1, 0, 0.5, 0)
+		sw.Size = UDim2.new(0, 54, 0, 24)
+		sw.BackgroundColor3 = Color3.fromRGB(70, 70, 86)
+		sw.BorderSizePixel = 0
+		sw.Text = ""
+		sw.Parent = row
+		local swCorner = Instance.new("UICorner")
+		swCorner.CornerRadius = UDim.new(1, 0)
+		swCorner.Parent = sw
+		local knob = Instance.new("Frame")
+		knob.AnchorPoint = Vector2.new(0, 0.5)
+		knob.Position = UDim2.new(0, 3, 0.5, 0)
+		knob.Size = UDim2.new(0, 18, 0, 18)
+		knob.BackgroundColor3 = Color3.fromRGB(245, 245, 250)
+		knob.BorderSizePixel = 0
+		knob.ZIndex = 2
+		knob.Parent = sw
+		local knobCorner = Instance.new("UICorner")
+		knobCorner.CornerRadius = UDim.new(1, 0)
+		knobCorner.Parent = knob
+		local function render()
+			sw.BackgroundColor3 = value and ACCENT or Color3.fromRGB(70, 70, 86)
+			knob.Position = UDim2.new(0, value and 33 or 3, 0.5, 0)
+		end
+		render()
+		sw.MouseButton1Click:Connect(function()
 			value = not value
-			b.Text = o.name .. ": " .. (value and "ON" or "OFF")
-			b.BackgroundColor3 = value and Color3.fromRGB(50, 110, 160) or Color3.fromRGB(45, 45, 58)
-			o.callback(value)
+			render()
+			if o.callback then
+				local ok, err = pcall(o.callback, value)
+				if not ok then
+					R.notify("ChessBlox", "error: " .. tostring(err))
+				end
+			end
 		end)
-		return { get = function()
-			return value
-		end }
+		return {
+			get = function()
+				return value
+			end,
+			set = function(v)
+				value = v and true or false
+				render()
+			end,
+		}
 	end
-	R.slider = function(_, o)
-		local frame = Instance.new("Frame")
-		frame.Size = UDim2.new(1, 0, 0, 36)
-		frame.BackgroundTransparency = 1
-		add(frame)
-		local label = Instance.new("TextLabel")
-		label.Size = UDim2.new(1, 0, 0, 16)
-		label.BackgroundTransparency = 1
-		label.TextXAlignment = Enum.TextXAlignment.Left
-		label.TextColor3 = Color3.fromRGB(215, 215, 224)
-		label.Font = Enum.Font.Gotham
-		label.TextSize = 12
-		label.Text = o.name .. ": " .. tostring(o.value)
-		label.Parent = frame
+
+	R.slider = function(tab, o)
+		local step = o.increment or 0.1
+		local value = o.value or o.min or 0
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 42)
+		row.BackgroundTransparency = 1
+		addRow(parentOf(tab), row)
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, 0, 0, 16)
+		lbl.BackgroundTransparency = 1
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = TEXT_MAIN
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 12
+		lbl.Text = tostring(o.name)
+		lbl.Parent = row
 		local track = Instance.new("TextButton")
-		track.Position = UDim2.new(0, 0, 0, 20)
-		track.Size = UDim2.new(1, 0, 0, 12)
-		track.BackgroundColor3 = Color3.fromRGB(60, 60, 74)
+		track.Position = UDim2.new(0, 0, 0, 22)
+		track.Size = UDim2.new(1, 0, 0, 16)
+		track.BackgroundColor3 = Color3.fromRGB(58, 58, 74)
 		track.BorderSizePixel = 0
 		track.Text = ""
-		track.Parent = frame
-		local value = o.value
-		local dragging = false
+		track.Parent = row
+		local trackCorner = Instance.new("UICorner")
+		trackCorner.CornerRadius = UDim.new(1, 0)
+		trackCorner.Parent = track
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.BackgroundColor3 = ACCENT
+		fill.BorderSizePixel = 0
+		fill.ZIndex = 2
+		fill.Parent = track
+		local fillCorner = Instance.new("UICorner")
+		fillCorner.CornerRadius = UDim.new(1, 0)
+		fillCorner.Parent = fill
+		local decimals = 0
+		if tostring(step):find("%.") then
+			decimals = #tostring(step):match("%.(%d+)$")
+		end
+		local function render()
+			local rel = (value - o.min) / math.max(o.max - o.min, 1e-6)
+			fill.Size = UDim2.new(clamp(rel, 0, 1), 0, 1, 0)
+			lbl.Text = tostring(o.name) .. ": " .. tostring(value)
+		end
 		local function apply(x)
-			local rel = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
-			local step = o.increment or 0.1
-			value = math.floor((o.min + rel * (o.max - o.min)) / step + 0.5) * step
-			value = math.clamp(value, o.min, o.max)
-			label.Text = o.name .. ": " .. tostring(value)
-			o.callback(value)
+			local pos, w = track.AbsolutePosition.X, track.AbsoluteSize.X
+			local rel = clamp((x - pos) / math.max(w, 1), 0, 1)
+			local raw = o.min + rel * (o.max - o.min)
+			value = math.floor(raw / step + 0.5) * step
+			value = clamp(value, o.min, o.max)
+			if decimals > 0 then
+				value = math.floor(value * 10 ^ decimals + 0.5) / 10 ^ decimals
+			end
+			render()
+			if o.callback then
+				local ok, err = pcall(o.callback, value)
+				if not ok then
+					R.notify("ChessBlox", "error: " .. tostring(err))
+				end
+			end
 		end
 		track.InputBegan:Connect(function(input)
 			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				dragging = true
+				dragSlider = apply
 				apply(input.Position.X)
 			end
 		end)
-		UserInputService.InputChanged:Connect(function(input)
-			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-				apply(input.Position.X)
-			end
-		end)
-		UserInputService.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				dragging = false
-			end
-		end)
-		return { get = function()
-			return value
-		end }
+		render()
+		return {
+			get = function()
+				return value
+			end,
+		}
 	end
-	R.dropdown = function(_, o)
+
+	R.dropdown = function(tab, o)
 		local idx = 1
 		for i, v in ipairs(o.options) do
 			if v == o.value then
@@ -1940,47 +1960,193 @@ local function buildCustomR()
 			end
 		end
 		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(1, 0, 0, 30)
-		b.BackgroundColor3 = Color3.fromRGB(45, 45, 58)
+		b.Size = UDim2.new(1, 0, 0, 34)
+		b.BackgroundColor3 = BTN_BG
 		b.BorderSizePixel = 0
-		b.TextColor3 = Color3.fromRGB(235, 235, 240)
+		b.TextColor3 = TEXT_MAIN
 		b.Font = Enum.Font.Gotham
 		b.TextSize = 13
-		b.Text = o.name .. ": " .. tostring(o.options[idx])
-		add(b)
+		b.TextXAlignment = Enum.TextXAlignment.Left
+		b.Text = ""
+		addRow(parentOf(tab), b)
+		local bPad = Instance.new("UIPadding")
+		bPad.PaddingLeft = UDim.new(0, 10)
+		bPad.Parent = b
+		local bCorner = Instance.new("UICorner")
+		bCorner.CornerRadius = UDim.new(0, 6)
+		bCorner.Parent = b
+		local function render()
+			b.Text = tostring(o.name) .. ": " .. tostring(o.options[idx])
+		end
+		render()
 		b.MouseButton1Click:Connect(function()
-			idx = idx % #o.options + 1
-			b.Text = o.name .. ": " .. tostring(o.options[idx])
-			o.callback(o.options[idx])
-		end)
-		return { get = function()
-			return o.options[idx]
-		end }
-	end
-	R.input = function(_, o)
-		local box = Instance.new("TextBox")
-		box.Size = UDim2.new(1, 0, 0, 30)
-		box.BackgroundColor3 = Color3.fromRGB(45, 45, 58)
-		box.BorderSizePixel = 0
-		box.TextColor3 = Color3.fromRGB(235, 235, 240)
-		box.Font = Enum.Font.Gotham
-		box.TextSize = 13
-		box.Text = o.value or ""
-		box.PlaceholderText = o.placeholder or ""
-		box.ClearTextOnFocus = false
-		add(box)
-		box.FocusLost:Connect(function()
-			o.callback(box.Text)
+			for _, old in ipairs(dropPopup:GetChildren()) do
+				if old:IsA("TextButton") then
+					old:Destroy()
+				end
+			end
+			for i, opt in ipairs(o.options) do
+				local ob = Instance.new("TextButton")
+				ob.Size = UDim2.new(1, 0, 0, 30)
+				ob.BackgroundColor3 = (i == idx) and ACCENT or BTN_BG
+				ob.BorderSizePixel = 0
+				ob.TextColor3 = (i == idx) and Color3.fromRGB(12, 12, 16) or TEXT_MAIN
+				ob.Font = Enum.Font.Gotham
+				ob.TextSize = 13
+				ob.Text = tostring(opt)
+				ob.LayoutOrder = i
+				ob.Parent = dropPopup
+				local oc = Instance.new("UICorner")
+				oc.CornerRadius = UDim.new(0, 6)
+				oc.Parent = ob
+				ob.MouseButton1Click:Connect(function()
+					idx = i
+					render()
+					closeDrop()
+					if o.callback then
+						local ok, err = pcall(o.callback, opt)
+						if not ok then
+							R.notify("ChessBlox", "error: " .. tostring(err))
+						end
+					end
+				end)
+			end
+			dropPopup.Visible = true
 		end)
 		return {
-			getText = function()
-				return box.Text
-			end,
-			setText = function(t)
-				box.Text = t
+			get = function()
+				return o.options[idx]
 			end,
 		}
 	end
+
+	R.input = function(tab, o)
+		local box = Instance.new("Frame")
+		box.Size = UDim2.new(1, 0, 0, 50)
+		box.BackgroundTransparency = 1
+		addRow(parentOf(tab), box)
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, 0, 0, 14)
+		lbl.BackgroundTransparency = 1
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = TEXT_DIM
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 11
+		lbl.Text = tostring(o.name)
+		lbl.Parent = box
+		local tb = Instance.new("TextBox")
+		tb.Position = UDim2.new(0, 0, 0, 18)
+		tb.Size = UDim2.new(1, 0, 0, 30)
+		tb.BackgroundColor3 = Color3.fromRGB(36, 36, 48)
+		tb.BorderSizePixel = 0
+		tb.TextColor3 = TEXT_MAIN
+		tb.Font = Enum.Font.Gotham
+		tb.TextSize = 13
+		tb.Text = tostring(o.value or "")
+		tb.PlaceholderColor3 = Color3.fromRGB(120, 124, 140)
+		tb.PlaceholderText = tostring(o.placeholder or "")
+		tb.ClearTextOnFocus = false
+		tb.TextXAlignment = Enum.TextXAlignment.Left
+		tb.Parent = box
+		local tbPad = Instance.new("UIPadding")
+		tbPad.PaddingLeft = UDim.new(0, 8)
+		tbPad.Parent = tb
+		local tbCorner = Instance.new("UICorner")
+		tbCorner.CornerRadius = UDim.new(0, 6)
+		tbCorner.Parent = tb
+		tb.FocusLost:Connect(function()
+			if o.callback then
+				local ok, err = pcall(o.callback, tb.Text)
+				if not ok then
+					R.notify("ChessBlox", "error: " .. tostring(err))
+				end
+			end
+		end)
+		return {
+			getText = function()
+				return tb.Text
+			end,
+			setText = function(t)
+				tb.Text = tostring(t)
+			end,
+		}
+	end
+
+	UserInputService.InputChanged:Connect(function(input)
+		if dragSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			dragSlider(input.Position.X)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragSlider = nil
+		end
+		if dropPopup.Visible then
+			closeDrop()
+		end
+	end)
+	UserInputService.InputBegan:Connect(function(input, gpe)
+		if gpe then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			if dropPopup.Visible then
+				closeDrop()
+			end
+		end
+	end)
+
+	local dragActive = false
+	local dragOff = Vector2.new(0, 0)
+	top.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragActive = true
+			local p = main.AbsolutePosition
+			dragOff = Vector2.new(input.Position.X - p.X, input.Position.Y - p.Y)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragActive and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local sg = gui.AbsoluteSize
+			local x = clamp(input.Position.X - dragOff.X, -UI_W + 60, math.max(-UI_W + 60, sg.X - 60))
+			local y = clamp(input.Position.Y - dragOff.Y, 0, math.max(0, sg.Y - 40))
+			main.AnchorPoint = Vector2.new(0, 0)
+			main.Position = UDim2.new(0, x, 0, y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragActive = false
+		end
+	end)
+
+	local function setVisible(v)
+		visible = v and true or false
+		main.Visible = visible
+		showBtn.Visible = not visible
+	end
+
+	hideBtn.MouseButton1Click:Connect(function()
+		setVisible(false)
+		coreNotify("ChessBlox", "UI hidden - press RightShift to show")
+	end)
+	showBtn.MouseButton1Click:Connect(function()
+		setVisible(true)
+	end)
+	UserInputService.InputBegan:Connect(function(input, gpe)
+		if gpe then
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.RightShift then
+			setVisible(not visible)
+		end
+	end)
+
+	R.setVisible = setVisible
+	R.isVisible = function()
+		return visible
+	end
+
 	return R
 end
 
@@ -2349,6 +2515,14 @@ local function buildUi(R)
 	-- Config tab.
 	local cfgTab = R.tab(window, "Config")
 	R.button(cfgTab, {
+		name = "Hide UI (RightShift shows)",
+		callback = function()
+			if R.setVisible then
+				R.setVisible(false)
+			end
+		end,
+	})
+	R.button(cfgTab, {
 		name = "Save config",
 		callback = function()
 			notify("ChessBlox", saveConfig() and "Config saved" or "Save failed")
@@ -2569,7 +2743,7 @@ local function updateVisuals(sideLabel)
 	bg.Visible = false
 	fill.Visible = false
 	if settings.showEval and results and results[1] then
-		local score = math.clamp(results[1].score / 100, -12, 12)
+		local score = clamp(results[1].score / 100, -12, 12)
 		local h = 200
 		local whiteH = h * (score + 12) / 24
 		bg.Visible = true
@@ -2596,62 +2770,17 @@ end
 local sideLabel
 local bootOk, bootErr = pcall(function()
 	setStatus("ChessBlox: starting...")
-	coreNotify("ChessBlox", "loading...")
+	coreNotify("ChessBlox", "ChessBlox UI loading...")
 	Game.init()
 	setStatus("ChessBlox: game adapter ok")
 	Game.buildFenMethods()
 	Game.buildMoveMethods()
 	loadConfig()
 	startMatchAutomation()
-
-	local prevDisableRequests, prevAnalytics = nil, nil
-	if getgenv then
-		pcall(function()
-			prevDisableRequests = getgenv().DISABLE_RAYFIELD_REQUESTS
-			prevAnalytics = getgenv().RAYFIELD_ANALYTICS
-			getgenv().DISABLE_RAYFIELD_REQUESTS = true
-			getgenv().RAYFIELD_ANALYTICS = false
-		end)
-	end
-	setStatus("ChessBlox: fetching Rayfield...")
-	local Rayfield, rayfieldErr = loadRayfield()
-	if getgenv then
-		pcall(function()
-			getgenv().DISABLE_RAYFIELD_REQUESTS = prevDisableRequests
-			getgenv().RAYFIELD_ANALYTICS = prevAnalytics
-		end)
-	end
-	setStatus(Rayfield and "ChessBlox: Rayfield fetched" or ("ChessBlox: Rayfield failed - " .. tostring(rayfieldErr)))
-
-	if Rayfield then
-		local before = guiCount()
-		local okUi, errUi = pcall(function()
-			sideLabel = buildUi(buildRayfieldR(Rayfield))
-		end)
-		if not okUi then
-			Rayfield, rayfieldErr = nil, "UI build failed: " .. tostring(errUi)
-		elseif guiCount() == before then
-			Rayfield, rayfieldErr = nil, "window not created"
-		else
-			forceRayfieldVisible()
-		end
-	end
-
-	if Rayfield then
-		setStatus("ChessBlox: Rayfield UI ready")
-		notify("ChessBlox", "Rayfield UI loaded")
-	else
-		coreNotify("ChessBlox", "Rayfield unavailable: " .. tostring(rayfieldErr))
-		local okFb, errFb = pcall(function()
-			sideLabel = buildUi(buildCustomR())
-		end)
-		if okFb then
-			setStatus("ChessBlox: fallback UI ready")
-			notify("ChessBlox", "fallback UI loaded")
-		else
-			error("fallback UI failed: " .. tostring(errFb))
-		end
-	end
+	setStatus("ChessBlox: building UI...")
+	sideLabel = buildUi(buildCustomR())
+	setStatus("ChessBlox: UI ready")
+	coreNotify("ChessBlox", "UI ready - RightShift hides/shows")
 end)
 
 local lastVisualUpdate = 0
