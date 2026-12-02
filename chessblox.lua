@@ -1,5 +1,5 @@
 -- ChessBlox
--- Byte executor. Built-in UI + highest-Stockfish engine (Lichess cloud eval / Stockfish.online / built-in).
+-- Byte executor. Rayfield UI + highest-Stockfish engine (Lichess cloud eval / Stockfish.online / built-in).
 
 -- ENGINE_START
 local Engine = {}
@@ -822,12 +822,15 @@ local clamp = math.clamp or function(v, lo, hi)
 end
 
 -- Guarantee a UI container that actually renders: some executors hand back a
--- detached folder from gethui, which leaves the GUI invisible.
-local function rendersUnderCoreGui(inst)
+-- detached or disabled container from gethui, which leaves the GUI invisible.
+local function containerRenders(inst)
 	local p = inst
 	while p do
 		if p == CoreGui then
 			return true
+		end
+		if p.Enabled == false then
+			return false
 		end
 		p = p.Parent
 	end
@@ -838,7 +841,7 @@ local realGethui = gethui
 if typeOf(realGethui) == "function" and getgenv then
 	getgenv().gethui = function()
 		local ok, h = pcall(realGethui)
-		if ok and h and rendersUnderCoreGui(h) then
+		if ok and h and containerRenders(h) then
 			return h
 		end
 		return CoreGui
@@ -849,7 +852,7 @@ local function uiParent()
 	local ok, h = pcall(function()
 		return gethui()
 	end)
-	if ok and h and rendersUnderCoreGui(h) then
+	if ok and h and containerRenders(h) then
 		return h
 	end
 	return CoreGui
@@ -868,17 +871,17 @@ local function setStatus(text)
 			statusGui.Parent = uiParent()
 			local frame = Instance.new("Frame")
 			frame.Position = UDim2.new(0, 12, 0, 12)
-			frame.Size = UDim2.new(0, 300, 0, 34)
+			frame.Size = UDim2.new(0, 440, 0, 40)
 			frame.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
 			frame.BorderSizePixel = 0
 			frame.Parent = statusGui
 			statusLabel = Instance.new("TextLabel")
-			statusLabel.Position = UDim2.new(0, 8, 0, 4)
-			statusLabel.Size = UDim2.new(1, -16, 1, -8)
+			statusLabel.Position = UDim2.new(0, 10, 0, 4)
+			statusLabel.Size = UDim2.new(1, -20, 1, -8)
 			statusLabel.BackgroundTransparency = 1
 			statusLabel.TextColor3 = Color3.fromRGB(140, 240, 170)
 			statusLabel.Font = Enum.Font.GothamBold
-			statusLabel.TextSize = 13
+			statusLabel.TextSize = 15
 			statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 			statusLabel.TextYAlignment = Enum.TextYAlignment.Top
 			statusLabel.TextWrapped = true
@@ -1514,6 +1517,289 @@ local function coreNotify(title, text)
 end
 
 
+-- Rayfield loader: highest-priority UI backend, fetched from the pinned source.
+local RAYFIELD_URLS = {
+	"https://sirius.menu/rayfield",
+	"https://raw.githubusercontent.com/sirius-menu/rayfield/main/source.lua",
+}
+
+-- Fetch with a hard wall-clock cap so a hung request can never freeze the script.
+local function fetchBody(url, cap)
+	local result = nil
+	local done = false
+	task.spawn(function()
+		local ok, res = pcall(function()
+			return requestFn({ Url = url, Method = "GET" })
+		end)
+		if ok and res then
+			local body = res.Body or res.body
+			if type(body) == "string" and #body > 0 then
+				result = body
+			end
+		end
+		if not result then
+			local ok2, body2 = pcall(function()
+				return game:HttpGet(url)
+			end)
+			if ok2 and type(body2) == "string" and #body2 > 0 then
+				result = body2
+			end
+		end
+		done = true
+	end)
+	local t0 = clock()
+	while not done and clock() - t0 < (cap or 8) do
+		task.wait(0.1)
+	end
+	return result
+end
+
+local function loadRayfield()
+	for _, url in ipairs(RAYFIELD_URLS) do
+		local body = fetchBody(url, 8)
+		if body then
+			local fn, err = loadstring(body)
+			if fn then
+				local ok, lib = pcall(fn)
+				if ok and type(lib) == "table" then
+					return lib, nil
+				end
+			end
+		end
+	end
+	return nil, "fetch or compile failed"
+end
+
+-- CreateWindow runs task.wait() while it tweens in, so it must live on its own thread.
+local function openRayfieldWindow(Rayfield, opts)
+	local out = nil
+	local done = false
+	task.spawn(function()
+		pcall(function()
+			out = Rayfield:CreateWindow(opts)
+		end)
+		done = true
+	end)
+	local t0 = clock()
+	while not done and clock() - t0 < 10 do
+		task.wait(0.1)
+	end
+	return out
+end
+
+-- Rayfield backend. Exposes the same primitives as the built-in UI.
+local function buildRayfieldR(Rayfield)
+	local R = {}
+
+	R.notify = function(title, content)
+		pcall(function()
+			Rayfield:Notify({ Title = title, Content = content, Duration = 4 })
+		end)
+	end
+
+	R.failed = false
+
+	R.window = function(opts)
+		local win = openRayfieldWindow(Rayfield, {
+			Name = (opts and opts.name) or "ChessBlox",
+			Icon = 0,
+			LoadingTitle = "ChessBlox",
+			LoadingSubtitle = "Byte",
+			Theme = "Default",
+			DisableRayfieldPrompts = true,
+			DisableBuildWarnings = true,
+			ConfigurationSaving = { Enabled = false, FolderName = "ChessBlox", FileName = "Config" },
+			Discord = { Enabled = false },
+			KeySystem = false,
+		})
+		if not win then
+			R.failed = true
+			return nil
+		end
+		return win
+	end
+
+	R.tab = function(window, name)
+		local ok, tab = pcall(function()
+			return window:CreateTab(name, 0)
+		end)
+		if ok and tab then
+			return tab
+		end
+		return { tab = tab, name = name, container = nil }
+	end
+
+	R.label = function(tab, text)
+		local ok, lv = pcall(function()
+			return tab:CreateLabel(tostring(text))
+		end)
+		if not ok or not lv then
+			return { setText = function() end }
+		end
+		return {
+			setText = function(t)
+				pcall(function()
+					lv:Set(tostring(t))
+				end)
+			end,
+		}
+	end
+
+	R.button = function(tab, o)
+		pcall(function()
+			tab:CreateButton({
+				Name = tostring(o.name),
+				Callback = function()
+					local ok, err = pcall(o.callback)
+					if not ok then
+						R.notify("ChessBlox", "error: " .. tostring(err))
+					end
+				end,
+			})
+		end)
+		return {}
+	end
+
+	R.toggle = function(tab, o)
+		local settings = nil
+		pcall(function()
+			settings = tab:CreateToggle({
+				Name = tostring(o.name),
+				CurrentValue = o.value and true or false,
+				Flag = tostring(o.name),
+				Callback = function(v)
+					local ok, err = pcall(o.callback, v)
+					if not ok then
+						R.notify("ChessBlox", "error: " .. tostring(err))
+					end
+				end,
+			})
+		end)
+		return {
+			get = function()
+				return settings and settings.CurrentValue or false
+			end,
+		}
+	end
+
+	R.slider = function(tab, o)
+		local settings = nil
+		pcall(function()
+			settings = tab:CreateSlider({
+				Name = tostring(o.name),
+				Range = { o.min, o.max },
+				CurrentValue = o.value or o.min or 0,
+				Increment = o.increment or 0.1,
+				Suffix = o.suffix,
+				Flag = tostring(o.name),
+				Callback = function(v)
+					local ok, err = pcall(o.callback, v)
+					if not ok then
+						R.notify("ChessBlox", "error: " .. tostring(err))
+					end
+				end,
+			})
+		end)
+		return {
+			get = function()
+				return settings and settings.CurrentValue or o.value or 0
+			end,
+		}
+	end
+
+	R.dropdown = function(tab, o)
+		local settings = nil
+		pcall(function()
+			settings = tab:CreateDropdown({
+				Name = tostring(o.name),
+				Options = o.options,
+				CurrentOption = { tostring(o.value or o.options[1]) },
+				Flag = tostring(o.name),
+				Callback = function(sel)
+					local v = (type(sel) == "table") and sel[1] or sel
+					local ok, err = pcall(o.callback, v)
+					if not ok then
+						R.notify("ChessBlox", "error: " .. tostring(err))
+					end
+				end,
+			})
+		end)
+		return {
+			get = function()
+				if settings and type(settings.CurrentOption) == "table" then
+					return settings.CurrentOption[1]
+				end
+				return o.value
+			end,
+		}
+	end
+
+	R.input = function(tab, o)
+		local last = tostring(o.value or "")
+		pcall(function()
+			tab:CreateInput({
+				Name = tostring(o.name),
+				PlaceholderText = tostring(o.placeholder or ""),
+				CurrentValue = last,
+				Flag = tostring(o.name),
+				Callback = function(text)
+					last = tostring(text)
+					local ok, err = pcall(o.callback, last)
+					if not ok then
+						R.notify("ChessBlox", "error: " .. tostring(err))
+					end
+				end,
+			})
+		end)
+		return {
+			getText = function()
+				return last
+			end,
+			setText = function(t)
+				last = tostring(t)
+			end,
+		}
+	end
+
+	local visible = true
+
+	local function syncVisible()
+		local ok, vis = pcall(function()
+			return Rayfield:IsVisible()
+		end)
+		if ok and type(vis) == "boolean" then
+			visible = vis
+		end
+		return visible
+	end
+
+	R.setVisible = function(v)
+		visible = v and true or false
+		pcall(function()
+			Rayfield:SetVisibility(visible)
+		end)
+		-- Rayfield debounces rapid toggles; re-read its real state shortly after
+		-- so a swallowed toggle cannot leave our flag out of sync.
+		task.delay(0.6, syncVisible)
+	end
+
+	R.isVisible = function()
+		return visible
+	end
+
+	UserInputService.InputBegan:Connect(function(input, gpe)
+		if gpe then
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.RightShift then
+			syncVisible()
+			R.setVisible(not visible)
+		end
+	end)
+
+	return R
+end
+
 -- Built-in UI backend: draggable tabbed panel, no external library.
 local UI_W, UI_H = 560, 430
 local ACCENT = Color3.fromRGB(96, 165, 250)
@@ -1530,6 +1816,8 @@ local function buildCustomR()
 	gui.ResetOnSpawn = false
 	gui.IgnoreGuiInset = true
 	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.ZIndex = 10
+	gui.Enabled = true
 	gui.Parent = uiParent()
 
 	local main = Instance.new("Frame")
@@ -1735,6 +2023,12 @@ local function buildCustomR()
 	local R = {}
 
 	R.notify = function(titleText, content)
+		if Rayfield then
+			pcall(function()
+				Rayfield:Notify({ Title = tostring(titleText), Content = tostring(content), Duration = 4 })
+			end)
+			return
+		end
 		toastToken = toastToken + 1
 		local tok = toastToken
 		toast.Text = tostring(titleText) .. ": " .. tostring(content)
@@ -1746,11 +2040,20 @@ local function buildCustomR()
 		end)
 	end
 
-	R.window = function()
-		return {}
+	R.window = function(_)
+		return { container = content }
 	end
 
+	R.usesRayfield = function()
+		return Rayfield ~= nil
+	end
+
+	local Rayfield = nil
+
 	R.tab = function(_, name)
+		if Rayfield then
+			return { container = nil }
+		end
 		local page = newPage(name)
 		pageList[name] = page
 		local btn = Instance.new("TextButton")
@@ -1775,6 +2078,9 @@ local function buildCustomR()
 	end
 
 	R.label = function(tab, text)
+		if Rayfield then
+			return { setText = function() end }
+		end
 		local l = Instance.new("TextLabel")
 		l.Size = UDim2.new(1, 0, 0, 0)
 		l.AutomaticSize = Enum.AutomaticSize.Y
@@ -1793,6 +2099,9 @@ local function buildCustomR()
 	end
 
 	R.button = function(tab, o)
+		if Rayfield then
+			return {}
+		end
 		local b = Instance.new("TextButton")
 		b.Size = UDim2.new(1, 0, 0, 34)
 		b.BackgroundColor3 = BTN_BG
@@ -1815,6 +2124,9 @@ local function buildCustomR()
 	end
 
 	R.toggle = function(tab, o)
+		if Rayfield then
+			return { get = function() return false end }
+		end
 		local value = o.value and true or false
 		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, 0, 0, 34)
@@ -1878,6 +2190,9 @@ local function buildCustomR()
 	end
 
 	R.slider = function(tab, o)
+		if Rayfield then
+			return { get = function() return o.value or 0 end }
+		end
 		local step = o.increment or 0.1
 		local value = o.value or o.min or 0
 		local row = Instance.new("Frame")
@@ -1953,6 +2268,9 @@ local function buildCustomR()
 	end
 
 	R.dropdown = function(tab, o)
+		if Rayfield then
+			return { get = function() return o.value end }
+		end
 		local idx = 1
 		for i, v in ipairs(o.options) do
 			if v == o.value then
@@ -2021,6 +2339,9 @@ local function buildCustomR()
 	end
 
 	R.input = function(tab, o)
+		if Rayfield then
+			return { getText = function() return tostring(o.value or "") end, setText = function() end }
+		end
 		local box = Instance.new("Frame")
 		box.Size = UDim2.new(1, 0, 0, 50)
 		box.BackgroundTransparency = 1
@@ -2122,6 +2443,15 @@ local function buildCustomR()
 
 	local function setVisible(v)
 		visible = v and true or false
+		if Rayfield then
+			if R.setVisible then
+				R.setVisible(visible)
+			end
+			if showBtn then
+				showBtn.Visible = not visible
+			end
+			return
+		end
 		main.Visible = visible
 		showBtn.Visible = not visible
 	end
@@ -2299,7 +2629,7 @@ local function buildUi(R)
 	-- Auto Play tab.
 	local autoTab = R.tab(window, "Auto Play")
 	R.toggle(autoTab, {
-		name = "Enable Auto Play",
+		name = "Auto Play",
 		value = settings.autoPlay,
 		callback = function(v)
 			settings.autoPlay = v
@@ -2394,7 +2724,7 @@ local function buildUi(R)
 		end,
 	})
 	R.toggle(visTab, {
-		name = "Best move arrow",
+		name = "Best Move",
 		value = settings.showArrow,
 		callback = function(v)
 			settings.showArrow = v
@@ -2635,7 +2965,7 @@ local function startMatchAutomation()
 end
 
 -- Visuals.
-local visualPool = { line = {}, head = {}, quad = {}, square = {} }
+local visualPool = { line = {}, head = {}, quad = {}, square = {}, mark = {} }
 
 local function getDrawing(list, i, kind)
 	local d = list[i]
@@ -2666,6 +2996,13 @@ local function updateVisuals(sideLabel)
 	local fen = Game.getFEN()
 	if not fen then
 		return
+	end
+	if not settings.boardOrigin or not settings.boardSize then
+		local _, pos, size = Game.findBoardFrame()
+		if pos and size then
+			settings.boardOrigin = { pos.X, pos.Y }
+			settings.boardSize = { size.X, size.Y }
+		end
 	end
 	if analysisCache.fen ~= fen then
 		analysisCache.fen = fen
@@ -2707,6 +3044,27 @@ local function updateVisuals(sideLabel)
 					head.Filled = true
 					head.Transparency = 0.15
 				end
+			end
+		end
+	end
+
+	for i = 1, 4 do
+		getDrawing(visualPool.mark, i, "Square").Visible = false
+	end
+	if settings.showArrow and results and results[1] then
+		local a = squareCenter(results[1].move.from)
+		local b = squareCenter(results[1].move.to)
+		if a and b and settings.boardSize then
+			local s = settings.boardSize[1] / 8
+			for i = 1, 2 do
+				local c = (i == 1) and a or b
+				local m = getDrawing(visualPool.mark, i, "Square")
+				m.Visible = true
+				m.Position = Vector2.new(c.X - s / 2, c.Y - s / 2)
+				m.Size = Vector2.new(s, s)
+				m.Color = Color3.fromRGB(80, 170, 255)
+				m.Filled = true
+				m.Transparency = 0.55
 			end
 		end
 	end
@@ -2770,17 +3128,56 @@ end
 local sideLabel
 local bootOk, bootErr = pcall(function()
 	setStatus("ChessBlox: starting...")
-	coreNotify("ChessBlox", "ChessBlox UI loading...")
+	coreNotify("ChessBlox", "ChessBlox loading...")
 	Game.init()
 	setStatus("ChessBlox: game adapter ok")
 	Game.buildFenMethods()
 	Game.buildMoveMethods()
 	loadConfig()
 	startMatchAutomation()
-	setStatus("ChessBlox: building UI...")
-	sideLabel = buildUi(buildCustomR())
-	setStatus("ChessBlox: UI ready")
-	coreNotify("ChessBlox", "UI ready - RightShift hides/shows")
+
+	local prevDisableRequests, prevAnalytics = nil, nil
+	if getgenv then
+		pcall(function()
+			prevDisableRequests = getgenv().DISABLE_RAYFIELD_REQUESTS
+			prevAnalytics = getgenv().RAYFIELD_ANALYTICS
+			getgenv().DISABLE_RAYFIELD_REQUESTS = true
+			getgenv().RAYFIELD_ANALYTICS = false
+		end)
+	end
+	setStatus("ChessBlox: loading Rayfield...")
+	local Rayfield, rayfieldErr = loadRayfield()
+	if getgenv then
+		pcall(function()
+			getgenv().DISABLE_RAYFIELD_REQUESTS = prevDisableRequests
+			getgenv().RAYFIELD_ANALYTICS = prevAnalytics
+		end)
+	end
+
+	if Rayfield then
+		setStatus("ChessBlox: Rayfield loaded, building UI...")
+		local okUi, errUi = pcall(function()
+			local R = buildRayfieldR(Rayfield)
+			sideLabel = buildUi(R)
+			if R.failed then
+				error("window creation failed")
+			end
+		end)
+		if not okUi then
+			Rayfield = nil
+			rayfieldErr = "UI build failed: " .. tostring(errUi)
+		end
+	end
+
+	if Rayfield then
+		setStatus("ChessBlox: Rayfield UI ready")
+		coreNotify("ChessBlox", "Rayfield UI ready - RightShift hides/shows")
+	else
+		coreNotify("ChessBlox", "Rayfield unavailable: " .. tostring(rayfieldErr))
+		setStatus("ChessBlox: building built-in UI...")
+		sideLabel = buildUi(buildCustomR())
+		setStatus("ChessBlox: built-in UI ready")
+	end
 end)
 
 local lastVisualUpdate = 0
