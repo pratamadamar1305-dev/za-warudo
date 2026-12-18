@@ -599,28 +599,16 @@ local function spineBookPart(label)
 	return nil
 end
 
+-- ESP only the book the desk guard asked for, never the whole shelf.
 local function refreshBookEsp()
 	local requested = getRequestedBook()
-	local seen = {}
-	for _, desc in ipairs(Workspace:GetDescendants()) do
-		local target = nil
-		if isBookInstance(desc) then
-			target = desc
-		elseif desc:IsA("TextLabel") then
-			target = spineBookPart(desc)
-		end
-		if target then
-			seen[target] = true
-			local num = labelNumber(target)
-			local isRequested = requested ~= nil and num == requested
-			local color = isRequested and Color3.fromRGB(80, 255, 120) or Color3.fromRGB(235, 235, 235)
-			local text = num and ("#" .. num) or "Book"
-			addEsp(bookEsp, target, color, text)
-		end
+	local target = requested and findBookByNumber(requested) or nil
+	if target then
+		addEsp(bookEsp, target, Color3.fromRGB(80, 255, 120), "#" .. tostring(requested))
 	end
 	local stale = {}
 	for inst in pairs(bookEsp) do
-		if not seen[inst] or not inst.Parent then
+		if inst ~= target or not inst.Parent then
 			table.insert(stale, inst)
 		end
 	end
@@ -735,7 +723,7 @@ end)
 
 createElement(EspTab, "CreateToggle", {
 	Name = "Library Books",
-	Description = "Highlights books, green = requested",
+	Description = "Highlights only the requested quest book",
 	CurrentValue = false,
 	Flag = "EspBooks",
 	Callback = function(value)
@@ -744,7 +732,7 @@ createElement(EspTab, "CreateToggle", {
 	end,
 }, {
 	name = "Library Books",
-	description = "Highlights books, green = requested",
+	description = "Highlights only the requested quest book",
 	value = false,
 	flag = "EspBooks",
 	callback = function(value)
@@ -942,10 +930,22 @@ task.spawn(function()
 
 			local prompts = collectPrompts()
 
-			-- Take the requested book only when we are not already carrying it.
+			-- Bring the requested book to us, then take it.
 			if not holdingBook(num) then
 				local book = findBookByNumber(num)
 				if book then
+					local root = getHRP()
+					if root then
+						-- Pull the book to our position so we do not walk the shelves.
+						pcall(function()
+							if book:IsA("BasePart") then
+								book.CFrame = root.CFrame * CFrame.new(2, 0, -3)
+							else
+								book:PivotTo(root.CFrame * CFrame.new(2, 0, -3))
+							end
+						end)
+						task.wait(0.1)
+					end
 					local bookPos = book:IsA("BasePart") and book.Position or book:GetPivot().Position
 					local prompt = nil
 					for _, p in ipairs(prompts) do
