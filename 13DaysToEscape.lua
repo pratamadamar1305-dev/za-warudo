@@ -354,8 +354,7 @@ local function holdingBook(num)
 	return containerHas(LocalPlayer:FindFirstChild("Backpack")) or containerHas(LocalPlayer.Character)
 end
 
--- Parse the KILL card for the target name ("Target: John" -> "John").
-local HIT_SKIP_WORDS = { "KILL", "HIT", "REWARD", "CASH", "TIME", "CONTRACT", "ACCEPT", "REWARD:", "PAYMENT" }
+-- Parse the hit card for the target name ("Target: John" -> "John").
 local HIT_PREFIX_PATTERNS = {
 	"^%s*[Kk][Ii][Ll][Ll]%s*:%s*",
 	"^%s*[Tt][Aa][Rr][Gg][Ee][Tt]%s*:%s*",
@@ -371,45 +370,113 @@ local function cleanHitName(text)
 	return cleaned:gsub("^%s+", ""):gsub("%s+$", "")
 end
 
-local function getHitCard()
+-- UI words that must never be treated as the target name.
+local HIT_UI_WORDS = {
+	"KILL", "HIT", "REWARD", "CASH", "TIME", "CONTRACT", "ACCEPT", "TARGET",
+	"PAYMENT", "SUSPICIOUS", "OBJECTIVE", "DELIVER", "BOOK", "RETURN", "CELL",
+	"LOCKDOWN", "LIBRARY", "LUNCH", "YARD", "ROLL", "CALL", "BUY", "ESCAPE",
+	"REMAINING", "MINUTES", "SECONDS", "OFFER", "INMATE", "GUARD",
+}
+
+local function isNameLike(text)
+	if #text < 3 or #text > 30 then return false end
+	if text:match("^%d") then return false end
+	if text:find("$") or text:find("%%") or text:find(":") then return false end
+	if not text:match("%a") then return false end
+	local upper = text:upper()
+	for _, word in ipairs(HIT_UI_WORDS) do
+		if upper == word then return false end
+	end
+	-- Real names are one or two words, not full sentences.
+	local words = 0
+	for _ in text:gmatch("%S+") do
+		words = words + 1
+	end
+	if words > 2 then return false end
+	return true
+end
+
+-- Find the visible KILL / HIT CONTRACT label on the card.
+local function findKillLabel()
 	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
 	if not playerGui then return nil end
+	local best, bestScore = nil, -1
 	for _, desc in ipairs(playerGui:GetDescendants()) do
 		if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isVisible(desc) then
 			local text = (desc.Text or ""):upper()
+			local score = -1
 			if text:find("KILL", 1, true) then
-				return desc:FindFirstAncestorWhichIsA("ScreenGui") or desc
+				score = 2
+			elseif text:find("HIT CONTRACT", 1, true) then
+				score = 1
+			end
+			if score > bestScore then
+				best, bestScore = desc, score
 			end
 		end
 	end
-	return nil
+	return best
 end
 
+-- Only read labels spatially near the KILL card so HUD text is ignored.
 local function getHitTargetName()
-	local card = getHitCard()
-	if not card then return nil end
+	local killLabel = findKillLabel()
+	if not killLabel then return nil end
+
+	local killPos, killSize = nil, nil
+	pcall(function()
+		killPos = killLabel.AbsolutePosition
+		killSize = killLabel.AbsoluteSize
+	end)
+
+	-- Scope to the card frame first (parent of the KILL text).
+	local scope = killLabel.Parent
+	if not scope or scope:IsA("ScreenGui") or scope:IsA("LayerCollector") then
+		scope = killLabel
+	end
+
 	local candidates = {}
-	for _, desc in ipairs(card:GetDescendants()) do
-		if desc:IsA("TextLabel") then
-			local raw = desc.Text or ""
-			local text = cleanHitName(raw)
-			if #text >= 3 then
-				local upper = text:upper()
-				local skipped = false
-				for _, word in ipairs(HIT_SKIP_WORDS) do
-					if upper == word or upper:find(word, 1, true) == 1 then
-						skipped = true
-						break
-					end
-				end
-				-- Reject pure numbers, timers and money.
-				if not skipped and not text:match("^%d") and not text:find("$") and not text:find(":") then
-					table.insert(candidates, text)
-				end
+	local function consider(desc)
+		if not desc:IsA("TextLabel") or desc == killLabel then return end
+		if not isVisible(desc) then return end
+		if killPos then
+			local near = true
+			pcall(function()
+				local pos = desc.AbsolutePosition
+				local size = desc.AbsoluteSize
+				local dx = math.abs((pos.X + size.X * 0.5) - (killPos.X + killSize.X * 0.5))
+				local dy = math.abs((pos.Y + size.Y * 0.5) - (killPos.Y + killSize.Y * 0.5))
+				near = dx < 420 and dy < 320
+			end)
+			if not near then return end
+		end
+		local text = cleanHitName(desc.Text or "")
+		if isNameLike(text) then
+			table.insert(candidates, text)
+		end
+	end
+
+	if scope == killLabel then
+		-- Fall back to a spatial scan of the whole PlayerGui.
+		local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+		if playerGui then
+			for _, desc in ipairs(playerGui:GetDescendants()) do
+				consider(desc)
+			end
+		end
+	else
+		for _, desc in ipairs(scope:GetDescendants()) do
+			consider(desc)
+		end
+		-- Also check siblings of the card frame (name often sits beside KILL).
+		local frame = scope.Parent
+		if frame then
+			for _, desc in ipairs(frame:GetDescendants()) do
+				consider(desc)
 			end
 		end
 	end
-	-- Prefer the longest name-like candidate.
+
 	local best = nil
 	for _, name in ipairs(candidates) do
 		if not best or #name > #best then
@@ -439,50 +506,127 @@ local function isExcludedNpc(name)
 	return false
 end
 
+-- Every living character in workspace, including nested folders.
+local function collectCharacters()
+	local list = {}
+	local seen = {}
+	for _, desc in ipairs(Workspace:GetDescendants()) do
+		if desc:IsA("Model") and not seen[desc] and desc ~= LocalPlayer.Character then
+			local humanoid = desc:FindFirstChildOfClass("Humanoid")
+			local hrp = desc:FindFirstChild("HumanoidRootPart") or desc.PrimaryPart
+			if humanoid and hrp and humanoid.Health > 0 then
+				seen[desc] = true
+				table.insert(list, { model = desc, hrp = hrp })
+			end
+		end
+	end
+	return list
+end
+
+local function nameMatches(model, targetName)
+	local target = targetName:lower()
+	local modelName = model.Name:lower()
+	if modelName:find(target, 1, true) or target:find(modelName, 1, true) then
+		return true
+	end
+	-- Token match: "John Doe" matches model "John" / "Doe".
+	for token in target:gmatch("%S+") do
+		if #token >= 3 and modelName:find(token, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function playerMatches(player, targetName)
+	local target = targetName:lower()
+	if player.Name:lower():find(target, 1, true) or target:find(player.Name:lower(), 1, true) then
+		return true
+	end
+	local display = (player.DisplayName or ""):lower()
+	if #display >= 3 and (display:find(target, 1, true) or target:find(display, 1, true)) then
+		return true
+	end
+	for token in target:gmatch("%S+") do
+		if #token >= 3 and (player.Name:lower():find(token, 1, true) or display:find(token, 1, true)) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Some builds mark the bounty target with an attribute or a red highlight.
+local function hasTargetMarker(model)
+	local attr = model:GetAttribute("HitTarget") or model:GetAttribute("Target") or model:GetAttribute("Bounty")
+	if attr then return true end
+	for _, desc in ipairs(model:GetDescendants()) do
+		local name = desc.Name:lower()
+		if name:find("target", 1, true) or name:find("bounty", 1, true) or name:find("hitmark", 1, true) then
+			return true
+		end
+		if desc:IsA("Highlight") then
+			local c = desc.FillColor
+			if c.R > 0.55 and c.G < 0.45 and c.B < 0.45 then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function teleportToPlayer(hrp, root)
+	pcall(function()
+		hrp.Anchored = false
+		hrp.CFrame = root.CFrame * CFrame.new(4, 0, 0)
+	end)
+end
+
 -- Pull the hit target next to us. Only runs while a KILL card is active.
 local function bringTarget()
 	local root = getHRP()
 	if not root then return false end
-	local card = getHitCard()
-	if not card then return false end
+	if not findKillLabel() then return false end
+
 	local targetName = getHitTargetName()
-	local fallback = nil
-	for _, model in ipairs(Workspace:GetChildren()) do
-		if model:IsA("Model") and model ~= LocalPlayer.Character then
-			local humanoid = model:FindFirstChildOfClass("Humanoid")
-			local hrp = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
-			if humanoid and hrp and humanoid.Health > 0 then
-				local matched = false
-				if targetName then
-					local a = model.Name:lower()
-					local b = targetName:lower()
-					matched = a:find(b, 1, true) ~= nil or b:find(a, 1, true) ~= nil
-				end
-				if matched then
-					hrp.CFrame = root.CFrame * CFrame.new(4, 0, 0)
-					return true
-				end
-				if not fallback and not isGuardName(model.Name) and not isExcludedNpc(model.Name) then
-					fallback = hrp
-				end
+	local characters = collectCharacters()
+	local nearestMatch, nearestMatchDist = nil, math.huge
+	local nearestMarked, nearestMarkedDist = nil, math.huge
+	local nearestFallback, nearestFallbackDist = nil, math.huge
+
+	for _, entry in ipairs(characters) do
+		local dist = (entry.hrp.Position - root.Position).Magnitude
+		if targetName and nameMatches(entry.model, targetName) then
+			if dist < nearestMatchDist then
+				nearestMatch, nearestMatchDist = entry.hrp, dist
+			end
+		elseif hasTargetMarker(entry.model) then
+			if dist < nearestMarkedDist then
+				nearestMarked, nearestMarkedDist = entry.hrp, dist
+			end
+		elseif not isGuardName(entry.model.Name) and not isExcludedNpc(entry.model.Name) then
+			if dist < nearestFallbackDist then
+				nearestFallback, nearestFallbackDist = entry.hrp, dist
 			end
 		end
 	end
-	-- Also match other players when the target is an inmate player.
+
+	-- Player targets (inmate players can be the mark).
 	if targetName then
 		for _, player in ipairs(Players:GetPlayers()) do
-			if player ~= LocalPlayer and player.Name:lower():find(targetName:lower(), 1, true) then
+			if player ~= LocalPlayer and playerMatches(player, targetName) then
 				local char = player.Character
-				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
 				if hrp then
-					hrp.CFrame = root.CFrame * CFrame.new(4, 0, 0)
+					teleportToPlayer(hrp, root)
 					return true
 				end
 			end
 		end
 	end
-	if fallback then
-		fallback.CFrame = root.CFrame * CFrame.new(4, 0, 0)
+
+	local chosen = nearestMatch or nearestMarked or nearestFallback
+	if chosen then
+		teleportToPlayer(chosen, root)
 		return true
 	end
 	return false
