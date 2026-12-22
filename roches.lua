@@ -25,7 +25,7 @@ do
 end
 
 local Config = {
-	stockfishDepth = 30,
+	stockfishDepth = 15,
 	autoplay = false,
 	hints = true,
 	toggleKey = Enum.KeyCode.F4,
@@ -275,36 +275,74 @@ local function firstToken(bestmove)
 	return nil
 end
 
--- One request per move: v2 primary, fallbacks only on failure.
+local function isUci(s)
+	return typeof(s) == "string" and s:match("^%a[1-8][a-h][1-8][%a]?$") ~= nil
+end
+
+-- 4-provider chain, every result validated as a real UCI move.
+-- Lichess (deep cache) -> stockfish.online v2 (max depth 15) -> chess-api.com -> chessdb.cn
 local function cloudBest(fen, depth)
 	local enc = http:UrlEncode(fen)
-	local data = decodeJson(fetchText("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. depth) or "")
-	if data and data.success and firstToken(data.bestmove) then
-		return {
-			coord = firstToken(data.bestmove),
-			eval = data.mate and ("#" .. tostring(data.mate)) or normEval(data.evaluation),
-			line = type(data.continuation) == "string" and data.continuation or nil,
-			source = "Stockfish Cloud d" .. depth,
-			depth = depth,
-		}
-	end
-	local function sphp(d)
-		local url = "https://stockfish.online/api/s.php?fen=" .. enc .. (d and ("&depth=" .. d) or "")
-		local j = decodeJson(fetchText(url) or "")
-		if j and firstToken(j.bestmove) then
-			return { coord = firstToken(j.bestmove), eval = normEval(j.eval), source = "Stockfish Cloud d" .. tostring(d or "?"), depth = tonumber(j.depth) or d or 0 }
-		end
-		return nil
-	end
-	local hit = sphp(depth) or (depth ~= 25 and sphp(25)) or sphp(nil)
-	if hit then return hit end
+	local d = math.clamp(depth or 15, 5, 15)
+
 	local j = decodeJson(fetchText("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=1") or "")
 	if j and type(j.pvs) == "table" and j.pvs[1] and type(j.pvs[1].moves) == "string" then
-		local eval = nil
-		if j.pvs[1].cp then eval = j.pvs[1].cp / 100
-		elseif j.pvs[1].mate then eval = "#" .. tostring(j.pvs[1].mate) end
-		return { coord = j.pvs[1].moves:match("%S+"), eval = eval, source = "Stockfish Cloud (Lichess)", depth = tonumber(j.depth) or 0 }
+		local coord = j.pvs[1].moves:match("%S+")
+		if isUci(coord) then
+			local eval = nil
+			if j.pvs[1].cp then eval = j.pvs[1].cp / 100
+			elseif j.pvs[1].mate then eval = "#" .. tostring(j.pvs[1].mate) end
+			return { coord = coord, eval = eval, source = "Stockfish Cloud (Lichess d" .. tostring(j.depth or "?") .. ")", depth = tonumber(j.depth) or 0 }
+		end
 	end
+
+	local data = decodeJson(fetchText("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. d) or "")
+	if data and data.success then
+		local coord = firstToken(data.bestmove)
+		if isUci(coord) then
+			return {
+				coord = coord,
+				eval = data.mate and ("#" .. tostring(data.mate)) or normEval(data.evaluation or data.eval),
+				line = type(data.continuation) == "string" and data.continuation or nil,
+				source = "Stockfish Cloud d" .. d,
+				depth = d,
+			}
+		end
+	end
+
+	if typeof(request) == "function" then
+		local ok, r = pcall(request, {
+			Url = "https://chess-api.com/v1",
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = http:JSONEncode({ fen = fen, depth = d }),
+		})
+		if ok and type(r) == "table" and typeof(r.Body) == "string" and r.Body ~= "" then
+			local c = decodeJson(r.Body)
+			if c then
+				local coord = isUci(c.move) and c.move or firstToken(c.bestmove)
+				if isUci(coord) then
+					local eval = nil
+					if c.mate then eval = "#" .. tostring(c.mate)
+					elseif type(c.eval) == "number" then eval = c.eval
+					elseif type(c.evaluation) == "number" then eval = c.evaluation
+					elseif type(c.centipawns) == "number" then eval = c.centipawns / 100 end
+					local line = nil
+					if type(c.continuation) == "string" then line = c.continuation
+					elseif type(c.pv) == "table" then line = table.concat(c.pv, " ") end
+					return { coord = coord, eval = eval, line = line, source = "Stockfish 17 (chess-api)", depth = tonumber(c.depth) or d }
+				end
+			end
+		end
+	end
+
+	local b = decodeJson(fetchText("https://www.chessdb.cn/cdb.php?action=querypv&board=" .. enc .. "&json=1") or "")
+	if b and b.status == "ok" and type(b.pv) == "table" and isUci(b.pv[1]) then
+		local eval = nil
+		if type(b.score) == "number" and math.abs(b.score) < 1000 then eval = b.score / 100 end
+		return { coord = b.pv[1], eval = eval, line = table.concat(b.pv, " "), source = "ChessDB d" .. tostring(b.depth or "?"), depth = tonumber(b.depth) or 0 }
+	end
+
 	return nil
 end
 
@@ -350,16 +388,15 @@ local function myClockMs(s)
 	return nil
 end
 
--- Cut depth when the clock is low so we never flag; full depth otherwise.
 local function pickDepth(s)
 	local d = Config.stockfishDepth
 	local ms = myClockMs(s)
 	if ms then
 		if ms < 12000 then d = math.min(d, 10)
-		elseif ms < 30000 then d = math.min(d, 18)
-		elseif ms < 60000 then d = math.min(d, 25) end
+		elseif ms < 30000 then d = math.min(d, 12)
+		elseif ms < 60000 then d = math.min(d, 14) end
 	end
-	return d
+	return math.clamp(d, 5, 15)
 end
 
 local Squares
@@ -592,7 +629,6 @@ local function lineText(line)
 	return " | " .. table.concat(out, " ")
 end
 
--- Instant first moves (no network wait), same book the Jax script uses.
 local function bookMove(text, ucis, color)
 	if color == 0 then
 		if #ucis == 0 then return "d2d4" end
@@ -1039,8 +1075,8 @@ local function mountUi()
 		end,
 	})
 	safe(tab.CreateSlider, tab, {
-		Name = "Stockfish Depth",
-		Range = { 15, 32 },
+		Name = "Stockfish Depth (max 15 cloud)",
+		Range = { 5, 15 },
 		Increment = 1,
 		CurrentValue = Config.stockfishDepth,
 		Callback = function(v)
