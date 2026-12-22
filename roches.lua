@@ -41,6 +41,31 @@ if getgenv().RochessConfig then
 end
 if uis.TouchEnabled then Config.moveDelay = math.max(Config.moveDelay, 0.4) end
 
+local C = {
+	running = true,
+	autoplay = Config.autoplay,
+	hints = Config.hints,
+	mode = "boot",
+	color = nil,
+	lastWarn = 0,
+	cooldown = 0,
+	failed = {},
+	hintFor = nil,
+	computed = nil,
+	lastFen = nil,
+	awaitingPly = nil,
+	awaitingSince = 0,
+	computedG = nil,
+	guiState = "boot",
+	lastBoard = "",
+	expected = nil,
+	confirmAt = 0,
+	pendingPos = nil,
+	pendingTicks = 0,
+	ep = nil,
+	connections = {},
+}
+
 local function fetchText(url)
 	if typeof(request) == "function" then
 		local ok, r = pcall(request, { Url = url, Method = "GET" })
@@ -152,7 +177,7 @@ local function fenToText(fen)
 			local c = row:sub(i, i)
 			local n = tonumber(c)
 			if n then
-				for _ = 1, n do file += 1 end
+				file += n
 			else
 				text[indexOf(file, rank)] = c
 				file += 1
@@ -161,12 +186,6 @@ local function fenToText(fen)
 		end
 	end
 	return table.concat(text)
-end
-
-local function fenEp(fen)
-	local ep = fen:match("^%S+%s+%S+%s+%S+%s+(%S+)")
-	if not ep or ep == "-" then return nil end
-	return coordToIndex(ep)
 end
 
 local function moveFromUci(uci, text)
@@ -256,42 +275,37 @@ local function firstToken(bestmove)
 	return nil
 end
 
--- Cloud Stockfish: v2 API first (deepest), then s.php, then Lichess cache.
-local function cloudCandidates(fen, depth)
+-- One request per move: v2 primary, fallbacks only on failure.
+local function cloudBest(fen, depth)
 	local enc = http:UrlEncode(fen)
-	local found = {}
-	local function add(coord, eval, source, d)
-		if coord then found[#found + 1] = { coord = coord, eval = eval, source = source, depth = d or 0 } end
+	local data = decodeJson(fetchText("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. depth) or "")
+	if data and data.success and firstToken(data.bestmove) then
+		return {
+			coord = firstToken(data.bestmove),
+			eval = data.mate and ("#" .. tostring(data.mate)) or normEval(data.evaluation),
+			line = type(data.continuation) == "string" and data.continuation or nil,
+			source = "Stockfish Cloud d" .. depth,
+			depth = depth,
+		}
 	end
-	local function tryV2(d)
-		local data = decodeJson(fetchText("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. d) or "")
-		if data and data.success and firstToken(data.bestmove) then
-			add(firstToken(data.bestmove), data.mate and ("#" .. tostring(data.mate)) or normEval(data.evaluation), "Stockfish Cloud d" .. d, d)
-			return true
-		end
-		return false
-	end
-	local function trySphp(d)
+	local function sphp(d)
 		local url = "https://stockfish.online/api/s.php?fen=" .. enc .. (d and ("&depth=" .. d) or "")
-		local data = decodeJson(fetchText(url) or "")
-		if data and firstToken(data.bestmove) then
-			add(firstToken(data.bestmove), normEval(data.eval), d and ("Stockfish Cloud d" .. d) or "Stockfish Cloud", tonumber(data.depth) or d or 0)
-			return true
+		local j = decodeJson(fetchText(url) or "")
+		if j and firstToken(j.bestmove) then
+			return { coord = firstToken(j.bestmove), eval = normEval(j.eval), source = "Stockfish Cloud d" .. tostring(d or "?"), depth = tonumber(j.depth) or d or 0 }
 		end
-		return false
+		return nil
 	end
-	if not tryV2(depth) then trySphp(depth) end
-	if depth ~= 25 then trySphp(25) end
-	trySphp(nil)
-	local data = decodeJson(fetchText("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=1") or "")
-	if data and type(data.pvs) == "table" and data.pvs[1] and type(data.pvs[1].moves) == "string" then
+	local hit = sphp(depth) or (depth ~= 25 and sphp(25)) or sphp(nil)
+	if hit then return hit end
+	local j = decodeJson(fetchText("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=1") or "")
+	if j and type(j.pvs) == "table" and j.pvs[1] and type(j.pvs[1].moves) == "string" then
 		local eval = nil
-		if data.pvs[1].cp then eval = data.pvs[1].cp / 100
-		elseif data.pvs[1].mate then eval = "#" .. tostring(data.pvs[1].mate) end
-		add(data.pvs[1].moves:match("%S+"), eval, "Stockfish Cloud (Lichess)", tonumber(data.depth) or 0)
+		if j.pvs[1].cp then eval = j.pvs[1].cp / 100
+		elseif j.pvs[1].mate then eval = "#" .. tostring(j.pvs[1].mate) end
+		return { coord = j.pvs[1].moves:match("%S+"), eval = eval, source = "Stockfish Cloud (Lichess)", depth = tonumber(j.depth) or 0 }
 	end
-	table.sort(found, function(a, b) return (a.depth or 0) > (b.depth or 0) end)
-	return found
+	return nil
 end
 
 local AppCache
@@ -329,11 +343,23 @@ local function getFen(s)
 	return nil
 end
 
-local function sessionMyTurn(s)
-	if type(s.isMyTurn) ~= "function" then return true end
-	local ok, t = pcall(function() return s:isMyTurn() end)
-	if ok then return t == true end
-	return true
+local function myClockMs(s)
+	if type(s.clockFor) ~= "function" or s.myColor == nil then return nil end
+	local ok, ms = pcall(function() return s:clockFor(s.myColor) end)
+	if ok and type(ms) == "number" then return ms end
+	return nil
+end
+
+-- Cut depth when the clock is low so we never flag; full depth otherwise.
+local function pickDepth(s)
+	local d = Config.stockfishDepth
+	local ms = myClockMs(s)
+	if ms then
+		if ms < 12000 then d = math.min(d, 10)
+		elseif ms < 30000 then d = math.min(d, 18)
+		elseif ms < 60000 then d = math.min(d, 25) end
+	end
+	return d
 end
 
 local Squares
@@ -491,17 +517,6 @@ local function playMoveGui(move)
 	return true
 end
 
-local function playMove(move)
-	local app = getApp()
-	if app and type(app.onBoardMove) == "function" then
-		local ok, res = pcall(function() return app.onBoardMove(move.from, move.to, move.promo or 0, false) end)
-		if ok then return true, "remote" end
-		warn("[RoChess] onBoardMove error: " .. tostring(res))
-		return false, "error"
-	end
-	return playMoveGui(move), "click"
-end
-
 local hintFrames, hintArrow = {}, false
 
 local function clearHint()
@@ -512,14 +527,16 @@ local function clearHint()
 	end
 	for _, f in ipairs(hintFrames) do pcall(function() f:Destroy() end) end
 	hintFrames = {}
+	C.hintFor = nil
 end
 
 local function drawHint(move)
 	clearHint()
 	local app = getApp()
 	if app and app.board and type(app.board.setArrow) == "function" then
-		local ok = pcall(function() app.board:setArrow("rochess_hint", move.from, move.to) end)
-		if ok then hintArrow = true; return end
+		if pcall(function() app.board:setArrow("rochess_hint", move.from, move.to) end) then
+			hintArrow = true
+		end
 	end
 	local squares = getSquares()
 	for _, idx in ipairs({ move.from, move.to }) do
@@ -535,28 +552,61 @@ local function drawHint(move)
 			hintFrames[#hintFrames + 1] = f
 		end
 	end
+	C.hintFor = moveId(move)
 end
 
-local function analyze(fen, text, ourColor, failed)
-	for _, c in ipairs(cloudCandidates(fen, Config.stockfishDepth)) do
-		if not failed[c.coord] then
-			local move = moveFromUci(c.coord, text)
-			if not move then
-				failed[c.coord] = true
-			elseif not failed[moveId(move)] then
-				local eval = c.eval
-				if ourColor == 1 and type(eval) == "number" then eval = -eval end
-				return { move = move, uci = c.coord, eval = eval, source = c.source, fen = fen }
-			end
-		end
+local function maybeHint(move)
+	if C.hints and C.hintFor ~= moveId(move) then
+		drawHint(move)
 	end
-	return nil
+end
+
+local function analyze(fen, text, ourColor, failed, depth)
+	local best = cloudBest(fen, depth or Config.stockfishDepth)
+	if not best then return nil end
+	if failed[best.coord] then return nil end
+	local move = moveFromUci(best.coord, text)
+	if not move then
+		failed[best.coord] = true
+		return nil
+	end
+	if failed[moveId(move)] then return nil end
+	local eval = best.eval
+	if ourColor == 1 and type(eval) == "number" then eval = -eval end
+	return { move = move, uci = best.coord, eval = eval, line = best.line, source = best.source, fen = fen }
 end
 
 local function evalText(v)
 	if type(v) == "number" then return string.format("%+.2f", v) end
 	if type(v) == "string" then return v end
 	return "?"
+end
+
+local function lineText(line)
+	if type(line) ~= "string" or line == "" then return "" end
+	local out = {}
+	for tok in line:gmatch("%S+") do
+		out[#out + 1] = tok
+		if #out >= 8 then break end
+	end
+	return " | " .. table.concat(out, " ")
+end
+
+-- Instant first moves (no network wait), same book the Jax script uses.
+local function bookMove(text, ucis, color)
+	if color == 0 then
+		if #ucis == 0 then return "d2d4" end
+		if #ucis == 1 and ucis[1] == "d2d4" then return "c2c4" end
+	else
+		if #ucis == 1 and ucis[1] == "d2d4" then return "d7d5" end
+		if #ucis == 2 and ucis[1] == "d2d4" and ucis[2] == "c2c4" then
+			for _, u in ipairs({ "e7e6", "c7c6", "d5c4" }) do
+				local m = moveFromUci(u, text)
+				if m and applyMove(text, m) then return u end
+			end
+		end
+	end
+	return nil
 end
 
 local ui = { rayfield = nil, status = nil, info = nil, autoToggle = nil, hintToggle = nil }
@@ -577,34 +627,37 @@ function ui.setInfo(text)
 	end
 end
 
-local C = {
-	running = true,
-	autoplay = Config.autoplay,
-	hints = Config.hints,
-	mode = "boot",
-	color = nil,
-	lastWarn = 0,
-	cooldown = 0,
-	failed = {},
-	-- session mode
-	computed = nil,
-	lastFen = nil,
-	awaitingPly = nil,
-	awaitingSince = 0,
-	-- gui mode
-	guiState = "boot",
-	lastBoard = "",
-	expected = nil,
-	confirmAt = 0,
-	pendingPos = nil,
-	pendingTicks = 0,
-	ep = nil,
-	connections = {},
-}
+local function sendSessionMove(s, move, uci)
+	local app = getApp()
+	local ok, err = pcall(function() return app.onBoardMove(move.from, move.to, move.promo or 0, false) end)
+	if not ok then
+		warn("[RoChess] onBoardMove error: " .. tostring(err))
+		return false
+	end
+	C.awaitingPly = #(s.ucis or {}) + 1
+	C.awaitingSince = os.clock()
+	print("[RoChess] sent " .. uci)
+	return true
+end
 
-local function sessionTick(s, fen)
+local function ourTurnIn(s, fen)
+	local fenTurn = fen:match("^%S+%s+(%S+)")
+	if C.color and fenTurn then
+		return fenTurn == (C.color == 0 and "w" or "b")
+	end
+	if type(s.isMyTurn) ~= "function" then return false end
+	local ok, t = pcall(function() return s:isMyTurn() end)
+	local turn = ok and t == true
+	if turn and fenTurn then
+		C.color = fenTurn == "w" and 0 or 1
+	end
+	return turn
+end
+
+local function sessionTick(s, fen, force)
 	if s.over then
 		C.computed = nil
+		clearHint()
 		ui.setStatus("Game over")
 		return
 	end
@@ -624,46 +677,53 @@ local function sessionTick(s, fen)
 			return
 		end
 	end
-	if not sessionMyTurn(s) then
+	if not ourTurnIn(s, fen) then
 		C.computed = nil
-		ui.setStatus((C.autoplay and "Autoplay ON" or "Hints ON") .. " | waiting for opponent...")
+		if C.hintFor then clearHint() end
+		ui.setStatus((C.autoplay and "Autoplay ON" or (C.hints and "Hints ON" or "Idle")) .. " | waiting for opponent...")
 		return
 	end
 	if C.lastFen ~= fen then
 		C.failed = {}
 		C.lastFen = fen
 	end
+	if force then C.cooldown = 0 end
 	if C.cooldown > os.clock() then return end
-	if not (C.autoplay or C.hints) then return end
+	if not (force or C.autoplay or C.hints) then return end
+
 	if C.computed and C.computed.fen == fen then
+		maybeHint(C.computed.move)
 		if C.autoplay then
-			local ok, how = playMove(C.computed.move)
-			if ok and how == "remote" then
-				C.awaitingPly = #(s.ucis or {}) + 1
-				C.awaitingSince = os.clock()
-				print("[RoChess] sent " .. C.computed.uci)
-			elseif ok then
-				C.expected = applyMove(fenToText(fen) or "", C.computed.move)
-				C.guiState = "confirm"
-				C.confirmAt = os.clock()
-				C.pendingPos, C.pendingTicks = nil, 0
-				C.mode = "gui"
-			else
-				C.failed[C.computed.uci] = true
-				C.computed = nil
-				C.cooldown = os.clock() + 3
-			end
+			if sendSessionMove(s, C.computed.move, C.computed.uci) then return end
+			C.failed[C.computed.uci] = true
+			C.computed = nil
+			C.cooldown = os.clock() + 3
 		end
 		return
 	end
-	ui.setStatus("Thinking | Stockfish d" .. tostring(Config.stockfishDepth) .. "...")
+
 	local text = fenToText(fen)
 	if not text then
 		C.cooldown = os.clock() + 1
 		return
 	end
 	local ourColor = C.color or 0
-	local best = analyze(fen, text, ourColor, C.failed)
+
+	if C.autoplay then
+		local book = bookMove(text, s.ucis or {}, ourColor)
+		if book and not C.failed[book] then
+			local m = moveFromUci(book, text)
+			if m and applyMove(text, m) then
+				ui.setStatus("Opening book | instant")
+				if sendSessionMove(s, m, book) then return end
+				C.failed[book] = true
+				C.cooldown = os.clock() + 3
+			end
+		end
+	end
+
+	ui.setStatus("Thinking | Stockfish d" .. tostring(pickDepth(s)) .. "...")
+	local best = analyze(fen, text, ourColor, C.failed, pickDepth(s))
 	if not best then
 		warn("[RoChess] cloud analysis failed, retrying")
 		C.cooldown = os.clock() + 2.5
@@ -672,25 +732,13 @@ local function sessionTick(s, fen)
 	end
 	C.computed = best
 	print("[RoChess] " .. best.source .. " best " .. best.uci .. " eval " .. evalText(best.eval))
-	ui.setInfo(best.source .. " | " .. best.uci .. " | eval " .. evalText(best.eval))
-	if C.hints then drawHint(best.move) end
+	ui.setInfo(best.source .. " | " .. best.uci .. " | eval " .. evalText(best.eval) .. lineText(best.line))
+	maybeHint(best.move)
 	if C.autoplay then
-		local ok, how = playMove(best.move)
-		if ok and how == "remote" then
-			C.awaitingPly = #(s.ucis or {}) + 1
-			C.awaitingSince = os.clock()
-			print("[RoChess] sent " .. best.uci)
-		elseif ok then
-			C.expected = applyMove(text, best.move)
-			C.guiState = "confirm"
-			C.confirmAt = os.clock()
-			C.pendingPos, C.pendingTicks = nil, 0
-			C.mode = "gui"
-		else
-			C.failed[best.uci] = true
-			C.computed = nil
-			C.cooldown = os.clock() + 3
-		end
+		if sendSessionMove(s, best.move, best.uci) then return end
+		C.failed[best.uci] = true
+		C.computed = nil
+		C.cooldown = os.clock() + 3
 	end
 end
 
@@ -706,7 +754,7 @@ local function guiPositionChange(old, new)
 		if C.expected and new == C.expected then
 			C.lastBoard = new
 			C.guiState = "wait"
-			clearHint()
+			if C.hintFor then clearHint() end
 			return
 		end
 		if not timedOut then
@@ -726,7 +774,7 @@ local function guiPositionChange(old, new)
 			enterGuiOur()
 		else
 			C.guiState = "wait"
-			clearHint()
+			if C.hintFor then clearHint() end
 		end
 		return
 	end
@@ -740,7 +788,7 @@ local function guiPositionChange(old, new)
 	C.ep = nil
 	C.computedG = nil
 	C.lastBoard = new
-	clearHint()
+	if C.hintFor then clearHint() end
 	C.guiState = "wait"
 end
 
@@ -750,8 +798,7 @@ local function guiPlay(g)
 		return
 	end
 	print("[RoChess] playing " .. g.uci)
-	local ok = playMoveGui(g.move)
-	if ok then
+	if playMoveGui(g.move) then
 		C.guiState = "confirm"
 		C.confirmAt = os.clock()
 		C.pendingPos, C.pendingTicks = nil, 0
@@ -764,15 +811,17 @@ end
 
 local function guiOurTurn(text, force)
 	if not (force or C.autoplay or C.hints) then return end
+	if force then C.cooldown = 0 end
 	if C.cooldown > os.clock() then return end
 	if C.computedG and C.computedG.text == text then
+		maybeHint(C.computedG.move)
 		if C.autoplay then guiPlay(C.computedG) end
 		return
 	end
 	local turn = C.color or 0
-	ui.setStatus((C.autoplay and "Autoplay ON" or "Thinking") .. " | querying Stockfish...")
+	ui.setStatus((C.autoplay and "Autoplay ON" or "Thinking") .. " | querying Stockfish d" .. tostring(Config.stockfishDepth) .. "...")
 	local fen = boardToFen(text, turn, C.ep)
-	local best = analyze(fen, text, turn, C.failed)
+	local best = analyze(fen, text, turn, C.failed, Config.stockfishDepth)
 	if not best then
 		C.cooldown = os.clock() + 2.5
 		ui.setStatus("Cloud failed, retrying...")
@@ -784,10 +833,10 @@ local function guiOurTurn(text, force)
 		C.cooldown = os.clock() + 1
 		return
 	end
-	C.computedG = { text = text, move = best.move, uci = best.uci, expected = expected, eval = best.eval, source = best.source }
+	C.computedG = { text = text, move = best.move, uci = best.uci, expected = expected }
 	print("[RoChess] " .. best.source .. " best " .. best.uci .. " eval " .. evalText(best.eval))
-	ui.setInfo(best.source .. " | " .. best.uci .. " | eval " .. evalText(best.eval))
-	if C.hints or force then drawHint(best.move) end
+	ui.setInfo(best.source .. " | " .. best.uci .. " | eval " .. evalText(best.eval) .. lineText(best.line))
+	maybeHint(best.move)
 	if C.autoplay then guiPlay(C.computedG) end
 end
 
@@ -846,7 +895,7 @@ local function tick()
 			C.computed, C.awaitingPly, C.lastFen = nil, nil, nil
 			C.guiState, C.lastBoard, C.expected = "boot", "", nil
 		end
-		sessionTick(s, fen)
+		sessionTick(s, fen, false)
 		return
 	end
 	if getSquares() then
@@ -870,14 +919,19 @@ end
 
 local function mainLoop()
 	while C.running do
-		task.wait(0.4)
+		task.wait(0.3)
 		local ok, err = pcall(tick)
 		if not ok then warn("[RoChess] loop error: " .. tostring(err)) end
 	end
 end
 
+local function redrawHint()
+	local m = C.computed and C.computed.move or (C.computedG and C.computedG.move)
+	if m then drawHint(m) end
+end
+
 local function dump()
-	local app = getSession() and getApp() or getApp()
+	local app = getApp()
 	local s = getSession()
 	local squares = getSquares()
 	local fr = squares and squares:FindFirstChild("S30")
@@ -887,7 +941,7 @@ local function dump()
 	end
 	warn("DUMP App=" .. tostring(app ~= nil) .. " session=" .. tostring(s ~= nil)
 		.. " over=" .. tostring(s and s.over) .. " squares=" .. tostring(squares ~= nil)
-		.. " S30=[" .. table.concat(kids, ",") .. "]")
+		.. " color=" .. tostring(C.color) .. " S30=[" .. table.concat(kids, ",") .. "]")
 end
 
 local function rescan()
@@ -905,21 +959,17 @@ local function requestHintNow()
 	local fen = s and getFen(s)
 	if s and fen and type(getApp().onBoardMove) == "function" then
 		if s.over then return end
-		if not sessionMyTurn(s) then
+		if not ourTurnIn(s, fen) then
 			ui.setStatus("Not your turn")
 			return
 		end
-		C.computed = nil
-		C.cooldown = 0
-		sessionTick(s, fen)
+		sessionTick(s, fen, true)
 		return
 	end
 	if C.guiState ~= "our_turn" then
 		ui.setStatus("Not your turn")
 		return
 	end
-	C.computedG = nil
-	C.cooldown = 0
 	guiOurTurn(C.lastBoard, true)
 end
 
@@ -940,7 +990,7 @@ local api = {
 	end,
 	toggleHints = function()
 		C.hints = not C.hints
-		if not C.hints then clearHint() end
+		if C.hints then redrawHint() else clearHint() end
 		if ui.hintToggle then pcall(function() ui.hintToggle:Set(C.hints) end) end
 		print("[RoChess] hints " .. (C.hints and "ON" or "OFF"))
 	end,
@@ -985,7 +1035,7 @@ local function mountUi()
 		CurrentValue = Config.hints,
 		Callback = function(v)
 			C.hints = v
-			if not v then clearHint() end
+			if v then redrawHint() else clearHint() end
 		end,
 	})
 	safe(tab.CreateSlider, tab, {
@@ -1003,7 +1053,7 @@ local function mountUi()
 	safe(tab.CreateButton, tab, { Name = "Unload", Callback = api.stop })
 	safe(rayfield.Notify, rayfield, {
 		Title = "RoChess",
-		Content = "Loaded - join a match to start",
+		Content = "Loaded - hints are automatic, join a match",
 		Duration = 4,
 	})
 end
