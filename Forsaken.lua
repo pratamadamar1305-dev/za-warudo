@@ -62,11 +62,13 @@ local KILLER_NAMES = {
 	["John Doe"] = true, ["1x1x1x1"] = true, ["c00lkidd"] = true, ["Coolkidd"] = true,
 	["Jason"] = true, ["Slasher"] = true, ["Noli"] = true, ["Guest 666"] = true,
 	["Azure"] = true, ["Nosferatu"] = true, ["Jane Doe"] = true, ["Vapor"] = true,
+	["Rosemary"] = true, ["WYST"] = true, ["Niloticus"] = true, ["Springtrap"] = true,
+	["Jeff The Killer"] = true, ["Inkfell"] = true, ["PCX"] = true, ["Baldi"] = true,
 }
 local SURVIVOR_NAMES = {
 	["Noob"] = true, ["Elliot"] = true, ["Guest 1337"] = true, ["Builderman"] = true,
 	["Shedletsky"] = true, ["Two Time"] = true, ["Dusekkar"] = true, ["Chance"] = true,
-	["Taph"] = true, ["007n7"] = true, ["Veeronica"] = true,
+	["Taph"] = true, ["007n7"] = true, ["Veeronica"] = true, ["Dummy"] = true,
 }
 local ITEM_NAMES = {
 	["medkit"] = true, ["bloxy cola"] = true, ["cola"] = true, ["pizza"] = true,
@@ -85,6 +87,7 @@ local cachedItems = {}
 local originalSizes = {}
 local lastScan = 0
 local lastUi = 0
+local lastRemoteFlush = 0
 
 -- Helpers.
 local function getHRP()
@@ -111,7 +114,7 @@ end
 -- Find a RemoteEvent by name substring (recursive, cached, safe).
 local remoteCache = {}
 local function getRemote(sub)
-	if remoteCache[sub] then return remoteCache[sub] end
+	if remoteCache[sub] ~= nil then return remoteCache[sub] end
 	local found
 	pcall(function()
 		for _, v in ipairs(ReplicatedStorage:GetDescendants()) do
@@ -123,6 +126,16 @@ local function getRemote(sub)
 	end)
 	remoteCache[sub] = found
 	return found
+end
+-- Like getRemote, but prints the resolved remote once for diagnostics.
+local loggedRemotes = {}
+local function findRemoteLog(sub)
+	local r = getRemote(sub)
+	if r and not loggedRemotes[sub] then
+		loggedRemotes[sub] = true
+		print("[Byte] Remote resolved:", sub, "->", r:GetFullName())
+	end
+	return r
 end
 
 -- Role detection: attribute checks first, then name heuristic.
@@ -395,44 +408,56 @@ end
 -- ============================================================
 -- Movement / stamina / hitbox
 -- ============================================================
-local staminaCache, maxStaminaCache
+-- Infinite Stamina (Forsaken): stamina state lives in the client Sprinting
+-- module (ReplicatedStorage.Systems.Character.Game.Sprinting), NOT in a
+-- NumberValue on the character. Require it once and disable loss + top up.
+local sprintModule
+local sprintLoaded = false
 local lastStaminaRefresh = 0
-local function refreshStaminaRefs()
-	staminaCache, maxStaminaCache = nil, nil
-	local char = LocalPlayer.Character
-	if not char then return end
+local function loadSprintModule()
+	if sprintLoaded then return sprintModule ~= nil end
+	sprintLoaded = true
+	local ok, mod = pcall(function()
+		local s = ReplicatedStorage:FindFirstChild("Systems")
+		local c = s and s:FindFirstChild("Character")
+		local g = c and c:FindFirstChild("Game")
+		local sp = g and g:FindFirstChild("Sprinting")
+		if not sp then return nil end
+		return require(sp)
+	end)
+	if ok and type(mod) == "table" then
+		sprintModule = mod
+	else
+		sprintModule = nil
+		warn("[Byte] Sprinting module not found — Infinite Stamina needs an executor that supports require (Delta/KRNL/CodeX/Velocity).")
+	end
+	return sprintModule ~= nil
+end
+local function applyStamina()
+	if not sprintModule then return end
 	pcall(function()
-		for _, v in ipairs(char:GetDescendants()) do
-			if v:IsA("NumberValue") or v:IsA("IntValue") then
-				local n = v.Name:lower()
-				if n:find("stamina", 1, true) then
-					if n:find("max", 1, true) then
-						maxStaminaCache = v
-					elseif not staminaCache then
-						staminaCache = v
-					end
-				end
-			end
-		end
+		sprintModule.StaminaLossDisabled = true
+		if sprintModule.MaxStamina then sprintModule.Stamina = sprintModule.MaxStamina end
+		if sprintModule.StaminaChanged then pcall(function() sprintModule.StaminaChanged:Fire() end) end
 	end)
 end
 local function tryStamina()
-	refreshStaminaRefs()
-	local char = LocalPlayer.Character
-	if not char then return end
+	if loadSprintModule() then
+		applyStamina()
+		notify("Infinite Stamina", "Sprinting module hooked — stamina locked.", 4)
+	else
+		notify("Infinite Stamina", "Sprinting module not found (executor may not support require).", 6)
+	end
+end
+local function releaseStamina()
+	pcall(function() if sprintModule then sprintModule.StaminaLossDisabled = false end end)
+end
+local function releaseSpeed()
 	pcall(function()
-		local b = char:FindFirstChild("StaminaLossDisabled")
-		if b and b:IsA("BoolValue") then b.Value = true end
-		local n = char:FindFirstChild("StaminaDisabled")
-		if n and n:IsA("BoolValue") then n.Value = true end
-		for _, v in ipairs(char:GetDescendants()) do
-			if v:IsA("BoolValue") then
-				local n = v.Name:lower()
-				if n:find("stamina", 1, true) and n:find("disable", 1, true) then
-					v.Value = true
-				end
-			end
-		end
+		if not sprintModule then return end
+		if sprintModule.SprintSpeed then sprintModule.SprintSpeed = 26 end
+		local mult = sprintModule.__speedMultiplier
+		if mult and mult:IsA("ValueBase") then mult.Value = 26 / 16 end
 	end)
 end
 
@@ -490,14 +515,30 @@ connections.espUpdate = RunService.Heartbeat:Connect(function()
 		lastScan = tick()
 		scanWorld()
 	end
+	if tick() - lastRemoteFlush > 15 then
+		lastRemoteFlush = tick()
+		remoteCache = {}
+	end
 end)
 
 connections.speed = RunService.Heartbeat:Connect(function()
 	if not Config.SpeedEnabled then return end
-	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	if hum then
 		pcall(function()
 			if hum.WalkSpeed ~= Config.WalkSpeed then hum.WalkSpeed = Config.WalkSpeed end
+		end)
+	end
+	-- Also drive the Sprinting module so sprint speed actually sticks (survivor).
+	if loadSprintModule() and sprintModule then
+		pcall(function()
+			if sprintModule.SprintSpeed then sprintModule.SprintSpeed = Config.WalkSpeed end
+			local mult = sprintModule.__speedMultiplier
+			local base = hum and hum:GetAttribute("BaseSpeed") or 16
+			if mult and mult:IsA("ValueBase") then
+				mult.Value = Config.WalkSpeed / math.max(base, 0.01)
+			end
 		end)
 	end
 end)
@@ -523,12 +564,11 @@ end)
 
 connections.stamina = RunService.Heartbeat:Connect(function()
 	if not Config.InfiniteStamina then return end
-	if staminaCache and maxStaminaCache then
-		pcall(function() staminaCache.Value = maxStaminaCache.Value end)
-	elseif tick() - lastStaminaRefresh > 2 then
+	if not loadSprintModule() then
 		lastStaminaRefresh = tick()
-		refreshStaminaRefs()
+		return
 	end
+	applyStamina()
 end)
 
 connections.tpwalk = RunService.Heartbeat:Connect(function()
@@ -557,7 +597,9 @@ local function isGeneratorDone(gen)
 	return ok and done == true
 end
 local function getRepairRemote()
-	return getRemote("RepairGenerator") or getRemote("Repair") or getRemote("Generator")
+	return findRemoteLog("RepairGenerator") or findRemoteLog("RepairGen")
+		or findRemoteLog("Repair") or findRemoteLog("Generator")
+		or findRemoteLog("CompleteGenerator") or findRemoteLog("SolveGenerator")
 end
 -- Auto Solve: fire the repair remote while you stand next to a generator. No teleport.
 connections.autosolve = RunService.Heartbeat:Connect(function()
@@ -623,7 +665,7 @@ connections.autoblock = RunService.Heartbeat:Connect(function()
 	local killer, dist = getNearestKiller()
 	if killer and dist <= Config.AutoBlockRange then
 		pcall(function()
-			local block = getRemote("Block")
+			local block = findRemoteLog("Block")
 			if block then block:FireServer() end
 		end)
 	end
@@ -654,7 +696,7 @@ connections.killaura = RunService.Heartbeat:Connect(function()
 			local h = char:FindFirstChild("HumanoidRootPart")
 			if h and (h.Position - hrp.Position).Magnitude <= Config.KillAuraRange then
 				pcall(function()
-					local atk = getRemote("Attack") or getRemote("Slash") or getRemote("M1")
+					local atk = findRemoteLog("Attack") or findRemoteLog("Slash") or findRemoteLog("M1")
 					if atk then atk:FireServer(p) end
 				end)
 			end
@@ -814,7 +856,10 @@ add(AutomationTab, "CreateButton", {
 add(MovementTab, "CreateSection", { Name = "Speed & Collision" })
 add(MovementTab, "CreateToggle", {
 	Name = "Speed Modifier", CurrentValue = false, Flag = "SpeedEnabled",
-	Callback = function(v) Config.SpeedEnabled = v end,
+	Callback = function(v)
+		Config.SpeedEnabled = v
+		if not v then releaseSpeed() end
+	end,
 })
 add(MovementTab, "CreateSlider", {
 	Name = "Walk Speed", Range = {12, 50}, Increment = 1, Suffix = " sps",
@@ -841,7 +886,7 @@ add(MovementTab, "CreateToggle", {
 	Name = "Infinite Stamina", CurrentValue = false, Flag = "InfiniteStamina",
 	Callback = function(v)
 		Config.InfiniteStamina = v
-		if v then tryStamina() end
+		if v then tryStamina() else releaseStamina() end
 	end,
 })
 
@@ -932,10 +977,10 @@ add(MiscTab, "CreateButton", {
 -- ============================================================
 for _, p in ipairs(Players:GetPlayers()) do setupPlayer(p) end
 connections.playerAdded = Players.PlayerAdded:Connect(setupPlayer)
-connections.localChar = LocalPlayer.CharacterAdded:Connect(refreshStaminaRefs)
+connections.localChar = LocalPlayer.CharacterAdded:Connect(loadSprintModule)
 
 scanWorld()
-refreshStaminaRefs()
+loadSprintModule()
 
 getgenv().ForsakenByte = {
 	Config = Config,
@@ -955,6 +1000,8 @@ getgenv().ForsakenByte = {
 		for k in pairs(espItems) do espItems[k] = nil end
 		restoreHitbox()
 		pcall(function()
+			releaseStamina()
+			releaseSpeed()
 			restoreNoclip()
 			Camera.FieldOfView = 70
 		end)
