@@ -1,8 +1,8 @@
--- Byte | Forsaken — Rayfield hub
+-- D Hub | Forsaken — Rayfield hub
 -- Client-side utilities for Forsaken. Use an alt account; ESP/stamina are
 -- low-risk, automation/teleport features are obvious to spectators.
-if getgenv().ForsakenByte then
-	getgenv().ForsakenByte.stop()
+if getgenv().ForsakenDHub then
+	getgenv().ForsakenDHub.stop()
 	task.wait(0.4)
 end
 
@@ -111,19 +111,31 @@ local function getPrimary(obj)
 	return nil
 end
 
--- Find a RemoteEvent by name substring (recursive, cached, safe).
+-- Remote lookup: build a name->RemoteEvent index once (cheap) and query it,
+-- instead of walking all of ReplicatedStorage on every call. The index is
+-- rebuilt on each 15s cache flush (espUpdate) and at startup.
 local remoteCache = {}
-local function getRemote(sub)
-	if remoteCache[sub] ~= nil then return remoteCache[sub] end
-	local found
+local remoteIndex = {}
+local function rebuildRemoteIndex()
+	remoteIndex = {}
 	pcall(function()
 		for _, v in ipairs(ReplicatedStorage:GetDescendants()) do
-			if v:IsA("RemoteEvent") and v.Name:lower():find(sub:lower(), 1, true) then
-				found = v
-				break
+			if v:IsA("RemoteEvent") then
+				table.insert(remoteIndex, { name = v.Name:lower(), remote = v })
 			end
 		end
 	end)
+end
+local function getRemote(sub)
+	if remoteCache[sub] ~= nil then return remoteCache[sub] end
+	local subL = sub:lower()
+	local found
+	for _, entry in ipairs(remoteIndex) do
+		if entry.name:find(subL, 1, true) then
+			found = entry.remote
+			break
+		end
+	end
 	remoteCache[sub] = found
 	return found
 end
@@ -133,7 +145,7 @@ local function findRemoteLog(sub)
 	local r = getRemote(sub)
 	if r and not loggedRemotes[sub] then
 		loggedRemotes[sub] = true
-		print("[Byte] Remote resolved:", sub, "->", r:GetFullName())
+		print("[D Hub] Remote resolved:", sub, "->", r:GetFullName())
 	end
 	return r
 end
@@ -208,6 +220,7 @@ local function updatePlayerEsp()
 		end
 		local v = espPlayers[player]
 		if v then
+			pcall(function()
 			local hrp = char:FindFirstChild("HumanoidRootPart")
 			local hum = char:FindFirstChildOfClass("Humanoid")
 			if not hrp or not hum then
@@ -246,6 +259,7 @@ local function updatePlayerEsp()
 					end
 				end
 			end
+			end)
 		end
 	end
 	-- Drop stale esp entries whose player left.
@@ -412,11 +426,17 @@ end
 -- module (ReplicatedStorage.Systems.Character.Game.Sprinting), NOT in a
 -- NumberValue on the character. Require it once and disable loss + top up.
 local sprintModule
-local sprintLoaded = false
-local lastStaminaRefresh = 0
+local sprintWarned = false
+local lastSprintTry = 0
+-- Snapshot the module's real defaults so release() restores them exactly.
+local origSprintSpeed, origSpeedMult = 26, 26 / 16
+-- Require the Sprinting module, retrying (throttled) until it exists instead of
+-- caching the first failure forever. Returns true once the module is available.
 local function loadSprintModule()
-	if sprintLoaded then return sprintModule ~= nil end
-	sprintLoaded = true
+	if sprintModule then return true end
+	local now = tick()
+	if now - lastSprintTry < 1.5 then return false end
+	lastSprintTry = now
 	local ok, mod = pcall(function()
 		local s = ReplicatedStorage:FindFirstChild("Systems")
 		local c = s and s:FindFirstChild("Character")
@@ -427,17 +447,36 @@ local function loadSprintModule()
 	end)
 	if ok and type(mod) == "table" then
 		sprintModule = mod
+		pcall(function()
+			if sprintModule.SprintSpeed then origSprintSpeed = sprintModule.SprintSpeed end
+			local m = sprintModule.__speedMultiplier
+			if m and m:IsA("ValueBase") then origSpeedMult = m.Value end
+		end)
+		sprintWarned = false
+		return true
 	else
 		sprintModule = nil
-		warn("[Byte] Sprinting module not found — Infinite Stamina needs an executor that supports require (Delta/KRNL/CodeX/Velocity).")
+		if not sprintWarned then
+			sprintWarned = true
+			warn("[D Hub] Sprinting module not found — Infinite Stamina needs an executor that supports require (Delta/KRNL/CodeX/Velocity).")
+		end
+		return false
 	end
-	return sprintModule ~= nil
 end
+-- Disable loss + fully refill. We also neutralise the module's own clamps/penalty
+-- (StaminaCap, timeUntilStaminaRecovers, isSpeedLocked, StaminaPenaltyActive) so
+-- the refill is NOT immediately capped back down — that cap is what made stamina
+-- appear to "decrease" when the toggle was on.
 local function applyStamina()
 	if not sprintModule then return end
 	pcall(function()
+		local char = LocalPlayer.Character
 		sprintModule.StaminaLossDisabled = true
+		sprintModule.timeUntilStaminaRecovers = 0
+		sprintModule.StaminaCap = nil
+		sprintModule.isSpeedLocked = false
 		if sprintModule.MaxStamina then sprintModule.Stamina = sprintModule.MaxStamina end
+		if char then pcall(function() char:SetAttribute("StaminaPenaltyActive", nil) end) end
 		if sprintModule.StaminaChanged then pcall(function() sprintModule.StaminaChanged:Fire() end) end
 	end)
 end
@@ -455,9 +494,9 @@ end
 local function releaseSpeed()
 	pcall(function()
 		if not sprintModule then return end
-		if sprintModule.SprintSpeed then sprintModule.SprintSpeed = 26 end
+		if sprintModule.SprintSpeed then sprintModule.SprintSpeed = origSprintSpeed end
 		local mult = sprintModule.__speedMultiplier
-		if mult and mult:IsA("ValueBase") then mult.Value = 26 / 16 end
+		if mult and mult:IsA("ValueBase") then mult.Value = origSpeedMult end
 	end)
 end
 
@@ -518,6 +557,7 @@ connections.espUpdate = RunService.Heartbeat:Connect(function()
 	if tick() - lastRemoteFlush > 15 then
 		lastRemoteFlush = tick()
 		remoteCache = {}
+		rebuildRemoteIndex()
 	end
 end)
 
@@ -556,7 +596,7 @@ connections.noclip = RunService.Stepped:Connect(function()
 	if not char then return end
 	for _, part in ipairs(char:GetDescendants()) do
 		if part:IsA("BasePart") and part.CanCollide then
-			noclipOrig[part] = true
+			noclipOrig[part] = part.CanCollide
 			part.CanCollide = false
 		end
 	end
@@ -564,10 +604,7 @@ end)
 
 connections.stamina = RunService.Heartbeat:Connect(function()
 	if not Config.InfiniteStamina then return end
-	if not loadSprintModule() then
-		lastStaminaRefresh = tick()
-		return
-	end
+	if not loadSprintModule() then return end
 	applyStamina()
 end)
 
@@ -660,10 +697,12 @@ connections.autopickup = RunService.Heartbeat:Connect(function()
 	end
 end)
 
+local lastBlockFire = 0
 connections.autoblock = RunService.Heartbeat:Connect(function()
 	if not Config.AutoBlock then return end
 	local killer, dist = getNearestKiller()
-	if killer and dist <= Config.AutoBlockRange then
+	if killer and dist <= Config.AutoBlockRange and tick() - lastBlockFire > 0.4 then
+		lastBlockFire = tick()
 		pcall(function()
 			local block = findRemoteLog("Block")
 			if block then block:FireServer() end
@@ -687,18 +726,22 @@ connections.hitbox = RunService.Heartbeat:Connect(function()
 	applyHitbox()
 end)
 
+local lastAuraFire = 0
 connections.killaura = RunService.Heartbeat:Connect(function()
 	if not Config.KillAura then return end
 	local hrp = getHRP()
 	if not hrp then return end
+	if tick() - lastAuraFire <= 0.4 then return end
 	for p, char in pairs(playerChars) do
 		if not isKiller(p, char) then
 			local h = char:FindFirstChild("HumanoidRootPart")
 			if h and (h.Position - hrp.Position).Magnitude <= Config.KillAuraRange then
+				lastAuraFire = tick()
 				pcall(function()
 					local atk = findRemoteLog("Attack") or findRemoteLog("Slash") or findRemoteLog("M1")
 					if atk then atk:FireServer(p) end
 				end)
+				break
 			end
 		end
 	end
@@ -718,10 +761,10 @@ end)
 Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
-	Name = "Byte | Forsaken",
-	LoadingTitle = "Byte Forsaken",
+	Name = "D Hub | Forsaken",
+	LoadingTitle = "D Hub Forsaken",
 	LoadingSubtitle = "Rayfield Hub",
-	ConfigurationSaving = { Enabled = true, FolderName = "ByteForsaken", FileName = "Config" },
+	ConfigurationSaving = { Enabled = true, FolderName = "DHubForsaken", FileName = "Config" },
 	KeySystem = false,
 })
 
@@ -961,15 +1004,15 @@ add(MiscTab, "CreateButton", {
 	end,
 })
 add(MiscTab, "CreateParagraph", {
-	Title = "Byte | Forsaken",
+	Title = "D Hub | Forsaken",
 	Content = "Rayfield hub. ESP + stamina are low-risk; automation, noclip, teleport and kill-aura are obvious. Use an alt + private server.",
 })
 add(MiscTab, "CreateButton", {
 	Name = "Unload Script",
-	Callback = function()
-		if getgenv().ForsakenByte then getgenv().ForsakenByte.stop() end
-		notify("Unload", "Forsaken script stopped", 4)
-	end,
+		Callback = function()
+			if getgenv().ForsakenDHub then getgenv().ForsakenDHub.stop() end
+			notify("Unload", "Forsaken script stopped", 4)
+		end,
 })
 
 -- ============================================================
@@ -980,9 +1023,10 @@ connections.playerAdded = Players.PlayerAdded:Connect(setupPlayer)
 connections.localChar = LocalPlayer.CharacterAdded:Connect(loadSprintModule)
 
 scanWorld()
+rebuildRemoteIndex()
 loadSprintModule()
 
-getgenv().ForsakenByte = {
+getgenv().ForsakenDHub = {
 	Config = Config,
 	stop = function()
 		for _, c in pairs(connections) do
@@ -1005,9 +1049,9 @@ getgenv().ForsakenByte = {
 			restoreNoclip()
 			Camera.FieldOfView = 70
 		end)
-		getgenv().ForsakenByte = nil
+		getgenv().ForsakenDHub = nil
 	end,
 }
 
-notify("Byte | Forsaken", "Loaded. Toggle features in the tabs.", 5)
-print("[Byte] Forsaken loaded. API: getgenv().ForsakenByte")
+notify("D Hub | Forsaken", "Loaded. Toggle features in the tabs.", 5)
+print("[D Hub] Forsaken loaded. API: getgenv().ForsakenDHub")
