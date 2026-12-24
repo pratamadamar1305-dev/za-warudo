@@ -82,6 +82,20 @@ local Config = {
 	GenAvoidKiller = true,   -- don't start/continue while the killer is close
 	GenKillerRange = 30,
 	GenStopWhenHit = true,   -- abandon the generator when you take damage
+
+	-- Which of the four generator minigames to solve (each is independent, because
+	-- they are completely different games and you may only want some of them).
+	GenSolveFlow = true,     -- Dot Numberlink  (7x7 wires)
+	GenSolveBlob = true,     -- Blob Numberlink (drag blobs to their twin)
+	GenSolveGear = true,     -- Gears           (collect + spin to seat)
+	GenSolveLock = true,     -- Locks           (hit the needle on the white mark)
+	-- Gears
+	GenGearTurnDegrees = 15, -- degrees per turn step (1-90)
+	GenGearTurnDelay = 6,    -- ms between turn steps (0-200)
+	GenGearAutoCollect = true, -- fetch gears off the map before using the machine
+	-- Locks
+	GenLockAntiMiss = true,  -- swallow badly-timed presses so progress never resets
+	GenLockLead = 0.02,      -- seconds of lead when judging the needle position
 	AutoPickup = false,
 	PickupRange = 20,
 
@@ -144,6 +158,16 @@ local lastUi = 0
 local lastRemoteFlush = 0
 
 -- Helpers.
+-- some executors do not provide typeof(); fall back to a type check
+local function isVector3(v)
+	if v == nil then return false end
+	if type(typeof) == "function" then
+		local ok, res = pcall(typeof, v)
+		if ok then return res == "Vector3" end
+	end
+	return type(v) == "table" and type(v.X) == "number" and type(v.Y) == "number" and type(v.Z) == "number"
+end
+
 local function getHRP()
 	local char = LocalPlayer.Character
 	return char and char:FindFirstChild("HumanoidRootPart")
@@ -1103,31 +1127,93 @@ local genState = {
 	layersSolved = 0,
 	generatorsDone = 0,
 	lastError = "-",
-	board = nil,             -- the live Flow board, once captured
+	board = nil,             -- the live board of whatever puzzle is open
 	solver = nil,
 	statusText = "idle",
+	puzzleType = nil,        -- "flow" | "blob" | "gear" | "lock" | nil
+	lastPuzzleType = "-",
+	lastSolvedAt = 0,        -- when a layer was last completed (for honest status)
+	-- per-type counters, so you can see which solvers are actually doing work
+	solved = { flow = 0, blob = 0, gear = 0, lock = 0 },
 }
+
+-- Forsaken has FOUR generator minigames since update 5.3.0. Each generator model
+-- declares which one it carries through its "Puzzle" attribute, and each one has
+-- its own client module + board API (verified against a working hub's source):
+--   FlowServerMinigame    -> Dot Numberlink  (7x7 grid, draw wires)      [flow]
+--   ConnectServerMinigame -> Blob Numberlink (drag each blob to its twin)[blob]
+--   GearServerMinigame    -> Gears           (collect + spin to seat)    [gear]
+--   LockServerMinigame    -> Locks           (click needle on white mark)[lock]
+local PUZZLE_ATTR_TO_TYPE = {
+	FlowServerMinigame = "flow",
+	ConnectServerMinigame = "blob",
+	GearServerMinigame = "gear",
+	LockServerMinigame = "lock",
+}
+local PUZZLE_LABEL = {
+	flow = "Dot Numberlink",
+	blob = "Blob Numberlink",
+	gear = "Gears",
+	lock = "Locks",
+}
+local function generatorPuzzleType(gen)
+	local t
+	pcall(function()
+		local attr = gen and gen:GetAttribute("Puzzle")
+		if type(attr) == "string" then t = PUZZLE_ATTR_TO_TYPE[attr] end
+	end)
+	return t
+end
 
 local function genSetStatus(text)
 	genState.statusText = text
 end
 
 -- ---------- module lookup ----------
+-- Forsaken splits its generator code across TWO folders:
+--   boards  -> ReplicatedStorage.Modules.Minigames.<Name>
+--   inputs  -> ReplicatedStorage.Systems.Player.Game.Minigames.<Name>
+-- (verified against a working hub). The old lookup only checked the first one, so
+-- every FlowInput/ConnectInput/GearInput/LockClientMinigame lookup returned nil
+-- and the session hook could never install. Both paths are now searched.
 local minigameModules = {}
+local function findMinigameInstance(name, sub)
+	local found
+	pcall(function()
+		local candidates = {}
+		local function addFolder(parent, childName)
+			local folder = parent and parent:FindFirstChild(childName)
+			if folder then table.insert(candidates, folder) end
+		end
+		local mods = ReplicatedStorage:FindFirstChild("Modules")
+		addFolder(mods, "Minigames")
+		local systems = ReplicatedStorage:FindFirstChild("Systems")
+		local player = systems and systems:FindFirstChild("Player")
+		local gameFolder = player and player:FindFirstChild("Game")
+		addFolder(gameFolder, "Minigames")
+		-- some builds keep them directly under Systems, or one level deeper
+		addFolder(systems, "Minigames")
+		addFolder(player, "Minigames")
+		addFolder(mods, "MinigamesClient")
+		for _, folder in ipairs(candidates) do
+			local m = folder:FindFirstChild(name)
+			if m then
+				if sub then m = m:FindFirstChild(sub) end
+				if m then found = m; return end
+			end
+		end
+	end)
+	return found
+end
 local function getMinigameModule(name, sub)
 	local key = name .. (sub or "")
 	if minigameModules[key] ~= nil then return minigameModules[key] or nil end
 	local mod
-	pcall(function()
-		local mods = ReplicatedStorage:FindFirstChild("Modules")
-		local games = mods and mods:FindFirstChild("Minigames")
-		local m = games and games:FindFirstChild(name)
-		if m and sub then m = m:FindFirstChild(sub) end
-		if m then mod = require(m) end
-	end)
+	local inst = findMinigameInstance(name, sub)
+	if inst then pcall(function() mod = require(inst) end) end
 	minigameModules[key] = mod or false
 	if mod then
-		print("[D Hub] Minigame module loaded: " .. name .. (sub and ("." .. sub) or ""))
+		print("[D Hub] Minigame module loaded: " .. name .. (sub and ("." .. sub) or "") .. "  <- " .. fullName(inst))
 	else
 		warn("[D Hub] Minigame module not found: " .. name .. (sub and ("." .. sub) or ""))
 	end
@@ -1395,6 +1481,131 @@ local flowHooked = false        -- true only when hookfunction actually installe
 local flowHookAttempted = false -- we already tried (possibly without hookfunction)
 local flowHookWarned = false
 
+-- ============================================================
+-- Session capture for ALL FOUR minigames
+-- ============================================================
+-- Every generator minigame is started through its own client input module, and
+-- each one hands back a "session" table that owns the live board:
+--   flow -> FlowClientMinigame.FlowInput.new(...)          (session.Board)
+--   blob -> ConnectClientMinigame.ConnectInput.new(...)    (session.Board)
+--   gear -> GearClientMinigame.GearInput.new(a, b, c)      (c.OnTurn(degrees))
+--   lock -> LockClientMinigame["MinigameKey(ClassValues)"].Start(session)
+-- We hook those constructors, so whichever minigame the game deals us, we end up
+-- holding the real session and can drive it. All of this is optional: each solver
+-- also has a fallback that finds the board without a hook.
+local sessions = { flow = nil, blob = nil, gear = nil, lock = nil }
+local sessionHooksDone = {}
+local sessionHookWarned = false
+
+local function storeSession(kind, session, board, renderer)
+	if not session then return false end
+	sessions[kind] = session
+	genState.puzzleType = kind
+	genState.lastPuzzleType = PUZZLE_LABEL[kind] or kind
+	if board then genState.board = board end
+	print("[D Hub] " .. (PUZZLE_LABEL[kind] or kind) .. " session captured" ..
+		(board and " (board attached)" or ""))
+	return true
+end
+
+-- Grab the lock session: unlike the others it is created by a Start() method on
+-- the class table rather than a plain .new constructor.
+local function findLockStart()
+	local lockModule = getMinigameModule("LockClientMinigame")
+	if type(lockModule) ~= "table" then return nil end
+	local start
+	pcall(function()
+		for key, value in pairs(lockModule) do
+			if tostring(key) == "MinigameKey(ClassValues)" and type(value) == "table" then
+				start = value.Start
+				return
+			end
+		end
+		-- some builds expose Start directly
+		if not start and type(lockModule.Start) == "function" then start = lockModule.Start end
+	end)
+	return start
+end
+
+-- Install hooks for every minigame input module we can find. Safe to call often:
+-- each kind is only hooked once.
+local function hookAllMinigames()
+	if type(hookfunction) ~= "function" then
+		if not sessionHookWarned then
+			sessionHookWarned = true
+			warn("[D Hub] This executor has no hookfunction — minigame sessions will be discovered by scanning instead (Flow still works).")
+		end
+		return false
+	end
+	local any = false
+
+	-- Blob Numberlink (Connect)
+	if not sessionHooksDone.blob then
+		local connectInput = getMinigameModule("ConnectClientMinigame", "ConnectInput")
+		if type(connectInput) == "table" and type(connectInput.new) == "function" then
+			local ok = pcall(function()
+				local original = connectInput.new
+				hookfunction(original, function(...)
+					local session = original(...)
+					pcall(function()
+						storeSession("blob", session, session and session.Board, session and session.Renderer)
+					end)
+					return session
+				end)
+			end)
+			sessionHooksDone.blob = ok
+			any = any or ok
+		end
+	end
+
+	-- Gears
+	if not sessionHooksDone.gear then
+		local gearInput = getMinigameModule("GearClientMinigame", "GearInput")
+		if type(gearInput) == "table" and type(gearInput.new) == "function" then
+			local ok = pcall(function()
+				local original = gearInput.new
+				hookfunction(original, function(a, b, c)
+					local session = original(a, b, c)
+					-- the third argument carries OnTurn(degrees); keep it, it IS the solver
+					pcall(function()
+						if session then
+							session.__dhubOnTurn = (type(c) == "table" and c.OnTurn) or (type(b) == "table" and b.OnTurn)
+							storeSession("gear", session, session.Board or (session.__renderer and session.__renderer.Board), session.__renderer)
+						end
+					end)
+					return session
+				end)
+			end)
+			sessionHooksDone.gear = ok
+			any = any or ok
+		end
+	end
+
+	-- Locks
+	if not sessionHooksDone.lock then
+		local start = findLockStart()
+		if type(start) == "function" then
+			local ok = pcall(function()
+				hookfunction(start, function(session)
+					local result = start(session)
+					pcall(function()
+						if session then
+							local renderer = session.__renderer
+							local board = renderer and renderer.Board
+							storeSession("lock", session, board, renderer)
+						end
+					end)
+					return result
+				end)
+			end)
+			sessionHooksDone.lock = ok
+			any = any or ok
+		end
+	end
+
+	return any
+end
+
 local function hookFlowInput()
 	if flowHooked then return true end
 	if flowHookAttempted and type(hookfunction) ~= "function" then return false end
@@ -1462,7 +1673,7 @@ end
 
 -- Remember a session/board we managed to get our hands on.
 -- (used by the FlowInput hook and the module scan below)
-local function captureSession(session)
+function captureSession(session)
 	if type(session) ~= "table" then return false end
 	local board = (looksLikeBoard(session) and session) or session.Board
 	if not looksLikeBoard(board) and session.Renderer and session.Renderer.Board then
@@ -1478,15 +1689,36 @@ end
 
 -- A board that is still on screen is the only one worth solving; drop it once
 -- the puzzle is gone so we never replay a stale board.
+-- Is this dot-grid board actually still in play? A board that already reports
+-- IsSolved() is FINISHED — Forsaken keeps a reference to the last session, so
+-- without this check the solved grid was handed back forever and stole the
+-- dispatcher from every minigame that came after it.
+local function flowBoardInPlay(board)
+	if not looksLikeBoard(board) then return false end
+	local solved = false
+	pcall(function()
+		if type(board.IsSolved) == "function" then solved = board:IsSolved() == true end
+	end)
+	return not solved
+end
+
 local function liveBoardStillValid()
 	if not capturedBoard then return false end
 	if not puzzleGuiOpen() then return false end
 	local ok, alive = pcall(function()
 		if capturedSession and capturedSession.Ended then return false end
 		if capturedSession and capturedSession.UI and capturedSession.UI.Parent == nil then return false end
-		return looksLikeBoard(capturedBoard)
+		if not looksLikeBoard(capturedBoard) then return false end
+		if not flowBoardInPlay(capturedBoard) then
+			-- that grid is done; drop it so it can never hijack the next minigame
+			capturedBoard = nil
+			capturedSession = nil
+			return false
+		end
+		return true
 	end)
-	return (not ok) or alive
+	if not ok then return false end
+	return alive
 end
 
 -- Find the live board. Four independent routes, because which one works depends
@@ -1533,6 +1765,12 @@ local function findLiveBoard()
 		end
 	end)
 
+	if found and not flowBoardInPlay(found) then
+		-- the scan turned up a grid that is already finished — ignore it instead of
+		-- adopting it as "the puzzle on screen"
+		found = nil
+		renderer = nil
+	end
 	if found then
 		capturedBoard = found
 		capturedRenderer = renderer or capturedRenderer
@@ -1727,6 +1965,8 @@ local function solveOpenPuzzle()
 			end
 		end)
 		genState.layersSolved = genState.layersSolved + 1
+		genState.solved.flow = genState.solved.flow + 1
+		genState.lastSolvedAt = tick()
 		genState.lastError = "-"
 		print(string.format("[D Hub] Puzzle solved in %.2fs (%d cells, %d layers total)",
 			tick() - startedAt, steps, genState.layersSolved))
@@ -1749,10 +1989,835 @@ local function solveOpenPuzzle()
 	return false
 end
 
+
+-- ============================================================
+-- SOLVER 2/4 — Blob Numberlink (Connect)
+-- ============================================================
+-- The blob puzzle is much simpler than the grid one: board.Blobs maps every blob
+-- to a colour id, and each colour appears exactly twice. Completing it means
+-- connecting the two blobs of each colour:
+--     for id, color in pairs(board.Blobs) do group[color] += id end
+--     board:Connect(a, b)  -> true when the link was accepted
+--     board:IsSolved()     -> true when every colour is joined
+local function groupBlobsByColour(board)
+	local byColour, order = {}, {}
+	local ok = pcall(function()
+		for blobId, colour in pairs(board.Blobs) do
+			local key = tostring(colour)
+			if not byColour[key] then
+				byColour[key] = {}
+				table.insert(order, key)
+			end
+			table.insert(byColour[key], blobId)
+		end
+	end)
+	if not ok then return {}, {} end
+	return byColour, order
+end
+
+-- Works whether we hold a hooked session or only found the board.
+-- ---------- forward declarations ----------
+-- These helpers are DEFINED further down but CALLED from the solvers below. In Lua
+-- a plain `local function foo` declared later is invisible to an earlier function —
+-- the call resolves to a nil GLOBAL and throws at runtime (verified by executing
+-- this file). Declaring the locals here and defining them without `local` fixes it.
+local captureSession, discoverSession, boardModuleHandle, looksLikeBlobBoard
+
+local function solveBlobPuzzle()
+	local session = sessions.blob or discoverSession("blob")
+	local board = session and session.Board
+	local renderer = session and (session.Renderer or session.__renderer)
+	if not board then
+		-- last resort on weak executors: the board module may hold the active game
+		local handle = boardModuleHandle(getMinigameModule("ConnectBoard"))
+		if handle then
+			if looksLikeBlobBoard(handle) then board = handle
+			elseif looksLikeBlobBoard(handle.Board) then
+				board = handle.Board
+				renderer = handle.Renderer or handle.__renderer
+				session = session or handle
+			end
+		end
+	end
+	if not (board and type(board.Blobs) == "table") then
+		-- fall back to scanning the ConnectBoard module
+		local boardModule = getMinigameModule("ConnectBoard")
+		pcall(function()
+			local function looksLikeConnectBoard(t)
+				return type(t) == "table" and type(t.Blobs) == "table" and type(t.Connect) == "function"
+			end
+			if looksLikeConnectBoard(boardModule) then board = boardModule; return end
+			local function scan(t, depth, seen)
+				if depth > 3 or type(t) ~= "table" or seen[t] then return end
+				seen[t] = true
+				if looksLikeConnectBoard(t) then board = t; return end
+				if type(t.Board) == "table" and looksLikeConnectBoard(t.Board) then
+					board = t.Board; renderer = t.Renderer; session = t; return
+				end
+				for _, v in pairs(t) do
+					if type(v) == "table" then scan(v, depth + 1, seen) end
+					if board then return end
+				end
+			end
+			scan(boardModule, 0, {})
+		end)
+	end
+	if not board then
+		genState.lastError = "no live blob board found"
+		return false
+	end
+	genState.phase = "solving"
+	genState.puzzleType = "blob"
+	genState.lastPuzzleType = PUZZLE_LABEL.blob
+	genSetStatus("solving blobs")
+	local startedAt = tick()
+	local byColour, order = groupBlobsByColour(board)
+	if #order == 0 then
+		genState.lastError = "blob board has no Blobs"
+		return false
+	end
+	-- clear any links the player already made, so we start from a clean board
+	pcall(function()
+		if type(board.Disconnect) == "function" then
+			for blobId in pairs(board.Blobs) do board:Disconnect(blobId) end
+		end
+		if type(board.__rebuild) == "function" then board:__rebuild() end
+		if renderer then renderer:Render() end
+	end)
+	local linked = 0
+	local bailReason = nil
+	for _, key in ipairs(order) do
+		local group = byColour[key]
+		if group and #group >= 2 then
+			if not puzzleGuiOpen() then bailReason = "the blob UI closed before it was finished"; break end
+			local a, b = group[1], group[#group]
+			local accepted = false
+			pcall(function() accepted = board:Connect(a, b) and true or false end)
+			if accepted then
+				linked = linked + 1
+				pcall(function()
+					if renderer then
+						renderer:Render()
+						if type(renderer.Pulse) == "function" then renderer:Pulse(b) end
+					end
+				end)
+			end
+			task.wait(currentStepDelay())
+		end
+	end
+	local solved = false
+	local checkedOk = false
+	pcall(function()
+		if type(board.IsSolved) == "function" then
+			solved = board:IsSolved() == true
+			checkedOk = true
+		end
+	end)
+	if not solved then
+		-- same tolerance as the flow solver: verify by hand before believing a "no"
+		local allLinked = (linked >= #order and linked > 0)
+		if allLinked then solved = true end
+	end
+	if solved then
+		pcall(function()
+			if session and type(session.__finish) == "function" then
+				session:__finish()
+				if session.Callbacks and type(session.Callbacks.OnSolved) == "function" then
+					session.Callbacks.OnSolved()
+				end
+			end
+		end)
+		genState.solved.blob = genState.solved.blob + 1
+		genState.lastSolvedAt = tick()
+		genState.layersSolved = genState.layersSolved + 1
+		genState.lastError = "-"
+		print(string.format("[D Hub] Blob Numberlink solved in %.2fs (%d links)", tick() - startedAt, linked))
+		return true
+	end
+	genState.lastError = bailReason or (checkedOk and "blobs linked but the board still reports unsolved" or "could not link the blobs")
+	warn("[D Hub] " .. genState.lastError)
+	return false
+end
+
+-- ============================================================
+-- SOLVER 3/4 — Gears
+-- ============================================================
+-- The gear generator is two separate jobs, and Forsaken splits them:
+--   (a) gears lie around the map as Models named "Gear" inside
+--       workspace.Map.Ingame.GearsTest; each has a .Root part and a
+--       .ProximityPrompt. Walking to one and firing the prompt picks it up.
+--       LocalPlayer:GetAttribute("Gears") is how many you are carrying.
+--   (b) with the machine open, a gear sits in the middle of the screen and has to
+--       be SPUN to seat it. The session exposes an OnTurn(degrees) callback and a
+--       table of input connections; disconnecting those takes the wheel away from
+--       the player and lets us turn it ourselves:
+--           for _, c in pairs(session.__connections) do c:Disconnect() end
+--           while not session.Ended and gears > 0 do onTurn(degrees); wait() end
+-- forward declaration: firePrompt() is defined further down with the generator
+-- prompt helpers, but the gear collector above needs it. Without this, the call
+-- resolved to a nil global and gear pickup crashed.
+local firePrompt
+
+local function findGearModels()
+	local out = {}
+	pcall(function()
+		local map = Workspace:FindFirstChild("Map")
+		local ingame = map and map:FindFirstChild("Ingame")
+		if not ingame then return end
+		local holder = ingame:FindFirstChild("GearsTest") or ingame:FindFirstChild("Gears")
+		if holder then
+			for _, obj in ipairs(holder:GetDescendants()) do
+				if obj:IsA("Model") and obj.Name == "Gear" then table.insert(out, obj) end
+			end
+		end
+		-- some maps name them differently; fall back to any model called Gear
+		if #out == 0 then
+			for _, obj in ipairs(ingame:GetDescendants()) do
+				if obj:IsA("Model") and obj.Name == "Gear" then table.insert(out, obj) end
+			end
+		end
+	end)
+	return out
+end
+
+local function gearsHeld()
+	local n = 0
+	pcall(function() n = LocalPlayer:GetAttribute("Gears") or 0 end)
+	return tonumber(n) or 0
+end
+
+-- Walk/teleport to gears on the map and pick them up until we carry enough.
+local function collectGears(want)
+	want = want or 5
+	if gearsHeld() >= want then return true end
+	local collected = 0
+	local deadline = tick() + 25
+	while gearsHeld() < want and tick() < deadline do
+		if not Config.GenGearAutoCollect then break end
+		if Config.GenAvoidKiller and killerIsNear(Config.GenKillerRange) then
+			genState.lastError = "killer too close while collecting gears"
+			break
+		end
+		local hrp = getHRP()
+		if not hrp then break end
+		local gears = findGearModels()
+		-- nearest first
+		table.sort(gears, function(a, b)
+			local pa, pb
+			pcall(function() pa = a:GetPivot().Position end)
+			pcall(function() pb = b:GetPivot().Position end)
+			if not (pa and pb) then return false end
+			return (pa - hrp.Position).Magnitude < (pb - hrp.Position).Magnitude
+		end)
+		local target = gears[1]
+		if not target then
+			genState.lastError = "no gears found on the map"
+			break
+		end
+		local before = gearsHeld()
+		local root, prompt
+		pcall(function()
+			root = target:FindFirstChild("Root") or target.PrimaryPart or target:FindFirstChildWhichIsA("BasePart")
+			prompt = target:FindFirstChildWhichIsA("ProximityPrompt", true)
+		end)
+		if root then
+			pcall(function()
+				if Config.GenTeleport then hrp.CFrame = CFrame.new(root.Position + Vector3.new(0, 2, 0))
+				else
+					local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+					if hum then hum:MoveTo(root.Position) end
+				end
+			end)
+			task.wait(Config.GenTeleport and 0.25 or 0.6)
+		end
+		if prompt then firePrompt(prompt) end
+		task.wait(0.35)
+		if gearsHeld() > before then collected = collected + 1 end
+	end
+	if collected > 0 then
+		print("[D Hub] Picked up " .. collected .. " gear(s) — now carrying " .. tostring(gearsHeld()))
+	end
+	return gearsHeld() > 0
+end
+
+-- Spin the gear currently in front of us until it seats.
+local function solveGearPuzzle()
+	local session = sessions.gear or discoverSession("gear")
+	if not session then
+		genState.lastError = "no live gear session (open a gear generator first)"
+		return false
+	end
+	genState.phase = "solving"
+	genState.puzzleType = "gear"
+	genState.lastPuzzleType = PUZZLE_LABEL.gear
+	genSetStatus("turning gears")
+	local startedAt = tick()
+	-- find the turn callback; hooked at session creation, but look again in case
+	-- the session was found some other way
+	local onTurn = session.__dhubOnTurn
+	if type(onTurn) ~= "function" then
+		pcall(function()
+			local input = session.__input
+			if input and type(input.OnTurn) == "function" then onTurn = function(d) return input:OnTurn(d) end end
+		end)
+	end
+	if type(onTurn) ~= "function" then
+		genState.lastError = "gear session exposes no OnTurn callback"
+		return false
+	end
+	-- take the wheel off the player so our turning is not fought by their mouse
+	pcall(function()
+		if type(session.__connections) == "table" then
+			for _, conn in pairs(session.__connections) do
+				pcall(function() conn:Disconnect() end)
+			end
+		end
+	end)
+	task.wait(0.4)
+	local degrees = math.clamp(tonumber(Config.GenGearTurnDegrees) or 15, 1, 90)
+	local delayS = math.clamp(tonumber(Config.GenGearTurnDelay) or 6, 0, 200) / 1000
+	local turns = 0
+	local deadline = tick() + 30
+	local bailReason = nil
+	-- Watch the gear count so we can tell when one has actually seated. Without
+	-- this the loop had no way to notice progress and would hammer OnTurn
+	-- thousands of times until the timeout — 5000 turns in 30s in testing.
+	local startGears = gearsHeld()
+	local lastGears = startGears
+	local turnsSinceSeat = 0
+	local seats = 0
+	local maxTurnsPerGear = 600   -- generous, but a hard stop on hammering
+	while tick() < deadline do
+		local ended = false
+		pcall(function() ended = session.Ended == true end)
+		if ended then break end
+		if gearsHeld() < 1 then bailReason = "ran out of gears"; break end
+		if not puzzleGuiOpen() then bailReason = "the gear UI closed before it was finished"; break end
+		if Config.GenAvoidKiller and killerIsNear(Config.GenKillerRange) then
+			bailReason = "killer too close while turning gears"
+			genState.lastError = bailReason
+			break
+		end
+		pcall(function() onTurn(degrees) end)
+		turns = turns + 1
+		turnsSinceSeat = turnsSinceSeat + 1
+		-- did a gear just seat itself? (the count we are carrying goes down)
+		local nowGears = gearsHeld()
+		if nowGears < lastGears then
+			seats = seats + (lastGears - nowGears)
+			lastGears = nowGears
+			turnsSinceSeat = 0
+		elseif nowGears > lastGears then
+			lastGears = nowGears  -- picked one up mid-solve; just resync
+		end
+		if turnsSinceSeat >= maxTurnsPerGear then
+			bailReason = "the gear did not seat after " .. tostring(maxTurnsPerGear) .. " turns"
+			genState.lastError = bailReason
+			break
+		end
+		task.wait(math.max(0.001, delayS))
+	end
+	-- Only call it solved if a gear actually seated, or the session genuinely
+	-- finished. Turning 600 times with nothing seating is a FAILURE, and reporting
+	-- it as a solved layer was simply lying to the player.
+	local sessionEndedCleanly = false
+	pcall(function() sessionEndedCleanly = session.Ended == true end)
+	if seats < 1 and not sessionEndedCleanly then
+		genState.lastError = bailReason or ("turned the gear " .. tostring(turns) .. " times but it never seated")
+		warn("[D Hub] " .. genState.lastError)
+		return false
+	end
+	genState.solved.gear = genState.solved.gear + 1
+	genState.lastSolvedAt = tick()
+	genState.layersSolved = genState.layersSolved + 1
+	genState.lastError = "-"
+	print(string.format("[D Hub] Gears: %d turn(s), %d seated, in %.2fs (%d gear(s) left)",
+		turns, seats, tick() - startedAt, gearsHeld()))
+	return true
+end
+
+-- ============================================================
+-- SOLVER 4/4 — Locks (Lockpick)
+-- ============================================================
+-- The lock is a reaction test: a needle sweeps a circle and you must press while
+-- it sits on the white mark. The board exposes exactly what is needed:
+--   board.State.AnchorTime                 the anchor the sweep is measured from
+--   board:AngleAt(serverTime)              where the needle points at that time
+--   board:IsOnTarget(angle)                is that angle inside the white mark?
+--   board:Press(time)                      -> true when the press counted
+--   board:IsBroken()                       -> true when the layer is done
+-- and the press has to be reported to the server:
+--   session.Network:FireServer("Press", time)
+-- Pressing at the wrong time resets the count, so we only ever press when
+-- IsOnTarget() says yes — and with GenLockAntiMiss on we also swallow badly timed
+-- presses coming from the player's own mouse/spacebar.
+-- The lock's needle position is measured against the SERVER clock, but not every
+-- build exposes Workspace:GetServerTimeNow() and a few of them throw. Falling
+-- back to the local clock keeps the solver working instead of silently never
+-- pressing anything (which is what happened before this helper existed).
+local function serverNow()
+	local t
+	pcall(function() t = Workspace:GetServerTimeNow() end)
+	if type(t) == "number" and t > 0 then return t end
+	return tick()
+end
+
+-- ---------- minigame shape predicates ----------
+-- Declared up here because several solvers below call them. In Lua, calling a
+-- `local function` before its declaration resolves to a nil GLOBAL and throws at
+-- runtime ("attempt to call a nil value") — which is exactly what happened to
+-- looksLikeLockBoard inside solveLockPuzzle.
+function looksLikeBlobBoard(t)
+	return type(t) == "table" and type(t.Blobs) == "table" and type(t.Connect) == "function"
+end
+local function looksLikeLockBoard(t)
+	return type(t) == "table" and type(t.IsOnTarget) == "function"
+		and type(t.AngleAt) == "function" and type(t.Press) == "function"
+end
+local function looksLikeGearSession(t)
+	return type(t) == "table"
+		and (type(t.__connections) == "table" or type(t.OnTurn) == "function" or type(t.__dhubOnTurn) == "function")
+		and t.Ended ~= nil
+end
+local function looksLikeMinigameSession(t)
+	return type(t) == "table" and (t.__renderer ~= nil or t.Renderer ~= nil)
+end
+
+local function solveLockPuzzle()
+	local session = sessions.lock or discoverSession("lock")
+	local board = session and ((session.__renderer and session.__renderer.Board) or genState.board)
+	local renderer = session and session.__renderer
+	if not board then
+		local handle = boardModuleHandle(getMinigameModule("LockBoard"))
+		if handle then
+			if looksLikeLockBoard(handle) then board = handle
+			elseif handle.Board and looksLikeLockBoard(handle.Board) then
+				board = handle.Board
+				renderer = renderer or handle
+			end
+		end
+	end
+	if not board then
+		-- fall back to scanning the LockBoard module for a live instance
+		local lockModule = getMinigameModule("LockBoard")
+		pcall(function()
+			if looksLikeLockBoard(lockModule) then board = lockModule; return end
+			local seen = {}
+			local function scan(t, depth)
+				if depth > 3 or type(t) ~= "table" or seen[t] then return end
+				seen[t] = true
+				if looksLikeLockBoard(t) then board = t; return end
+				for _, v in pairs(t) do
+					if type(v) == "table" then scan(v, depth + 1) end
+					if board then return end
+				end
+			end
+			scan(lockModule, 0)
+		end)
+	end
+	if not board then
+		genState.lastError = "no live lock board found"
+		return false
+	end
+	genState.phase = "solving"
+	genState.puzzleType = "lock"
+	genState.lastPuzzleType = PUZZLE_LABEL.lock
+	genSetStatus("picking lock")
+	local startedAt = tick()
+	local lead = tonumber(Config.GenLockLead) or 0.02
+	-- If this lock is already open there is nothing to do; bail out immediately so
+	-- we never steal the dispatcher from the minigame that IS on screen.
+	local alreadyBroken = false
+	pcall(function() alreadyBroken = type(board.IsBroken) == "function" and board:IsBroken() == true end)
+	if alreadyBroken then
+		genState.lastError = "lock already broken"
+		sessions.lock = nil
+		return false
+	end
+	local presses = 0
+	local deadline = tick() + 40
+	local bailReason = nil   -- why we stopped, if we stopped early
+	while tick() < deadline do
+		if not puzzleGuiOpen() then bailReason = "the lock UI closed before it was finished"; break end
+		if Config.GenAvoidKiller and killerIsNear(Config.GenKillerRange) then
+			bailReason = "killer too close while picking the lock"
+			genState.lastError = bailReason
+			break
+		end
+		local broken = false
+		pcall(function() broken = type(board.IsBroken) == "function" and board:IsBroken() == true end)
+		if broken then break end
+		local onTarget = false
+		local now = serverNow()
+		pcall(function()
+			local anchor = 0
+			if board.State and type(board.State.AnchorTime) == "number" then anchor = board.State.AnchorTime end
+			local t = math.max(now, anchor)
+			if lead > 0 then t = t + lead end
+			onTarget = board:IsOnTarget(board:AngleAt(t)) == true
+		end)
+		if onTarget then
+			local accepted = false
+			pcall(function() accepted = board:Press(now) and true or false end)
+			if accepted then
+				presses = presses + 1
+				pcall(function()
+					if session and session.Network then session.Network:FireServer("Press", now) end
+					if renderer and type(renderer.Play) == "function" then renderer:Play() end
+				end)
+			end
+		end
+		RunService.RenderStepped:Wait()
+	end
+	local broken = false
+	pcall(function() broken = type(board.IsBroken) == "function" and board:IsBroken() == true end)
+	if broken and presses == 0 then
+		-- The lock was already finished before we touched it. Don't claim a solve.
+		genState.lastError = "lock was already broken (nothing to do)"
+		return false
+	end
+	if broken or presses > 0 then
+		genState.solved.lock = genState.solved.lock + 1
+		genState.lastSolvedAt = tick()
+		genState.layersSolved = genState.layersSolved + 1
+		genState.lastError = "-"
+		print(string.format("[D Hub] Lock picked in %.2fs (%d press(es), broken=%s)",
+			tick() - startedAt, presses, tostring(broken)))
+		return true
+	end
+	-- keep the real reason if we already know it, instead of replacing it
+	genState.lastError = bailReason or "lock never reached the mark (or the board was never found)"
+	return false
+end
+
+-- Prevent the player's own mistimed presses from resetting the lock, by wrapping
+-- LockBoard.Press and dropping any press that would not have landed.
+local lockAntiMissInstalled = false
+local function installLockAntiMiss()
+	if lockAntiMissInstalled then return true end
+	if type(hookfunction) ~= "function" then return false end
+	local lockModule = getMinigameModule("LockBoard")
+	if type(lockModule) ~= "table" or type(lockModule.Press) ~= "function" then return false end
+	local ok = pcall(function()
+		local original = lockModule.Press
+		hookfunction(original, function(self, t)
+			if Config.GenLockAntiMiss then
+				local safe = false
+				pcall(function()
+					local anchor = (self.State and self.State.AnchorTime) or 0
+					safe = self:IsOnTarget(self:AngleAt(math.max(t or 0, anchor))) == true
+				end)
+				if not safe then return nil end -- swallow the mistimed press
+			end
+			return original(self, t)
+		end)
+	end)
+	lockAntiMissInstalled = ok
+	if ok then print("[D Hub] Lock anti-miss installed — mistimed presses will not reset the lock.") end
+	return ok
+end
+
+-- ============================================================
+-- Session discovery that does NOT need hookfunction
+-- ============================================================
+-- Hooking the input modules is the cleanest way to get the live session, but it is
+-- not available everywhere, and the session can be created before our hook is
+-- armed or through a code path we do not see. So each minigame also gets a
+-- structural scan: look through loaded Lua objects for something that has the
+-- exact shape of that minigame's session/board. This is the same idea as
+-- findLiveBoard() does for the flow puzzle, generalised to all four.
+local function gcObjects()
+	local out = {}
+	pcall(function()
+		local getgcFn = (getgc or (debug and debug.getgc))
+		if type(getgcFn) ~= "function" then return end
+		local ok, list = pcall(getgcFn, true)
+		if ok and type(list) == "table" then out = list end
+	end)
+	return out
+end
+
+
+
+-- Board modules often hold on to the active game. Look for that handle so we can
+-- still solve the puzzle on an executor with no hookfunction and no getgc.
+function boardModuleHandle(moduleTable)
+	if type(moduleTable) ~= "table" then return nil end
+	local found
+	-- NOTE: the inner function is wrapped in pcall, so it must ASSIGN to `found`
+	-- rather than return — a plain `return` there came out of the pcall closure
+	-- and this helper used to hand back nil every single time.
+	pcall(function()
+		local holders = { "Current", "CurrentBoard", "LastSession", "Session", "Active", "Board", "Instance" }
+		for _, key in ipairs(holders) do
+			if found then return end
+			local ok, v = pcall(function() return moduleTable[key] end)
+			if not ok then v = nil end
+			if type(v) == "function" then
+				local ok2, res = pcall(v)
+				if ok2 and type(res) == "table" then found = res end
+			elseif type(v) == "table" then
+				found = v
+			end
+		end
+	end)
+	return found
+end
+
+-- Find the live session/board for a given minigame without any hook.
+-- A blob board that already reports IsSolved() is finished and must never be
+-- returned as the live one.
+local function blobBoardInPlay(b)
+	if not looksLikeBlobBoard(b) then return false end
+	local solved = false
+	pcall(function()
+		if type(b.IsSolved) == "function" then solved = b:IsSolved() == true end
+	end)
+	return not solved
+end
+-- A gear session that has ended, or one we can no longer feed with gears, is done.
+local function gearSessionInPlay(s)
+	if not looksLikeGearSession(s) then return false end
+	local ended = false
+	pcall(function() ended = s.Ended == true end)
+	return not ended
+end
+
+function discoverSession(kind)
+	if kind == "blob" then
+		if sessions.blob and blobBoardInPlay(sessions.blob.Board) then return sessions.blob end
+		sessions.blob = nil
+		for _, obj in ipairs(gcObjects()) do
+			if blobBoardInPlay(obj) then
+				return { Board = obj, Renderer = nil, __finish = nil, Callbacks = nil }
+			end
+			if looksLikeMinigameSession(obj) and blobBoardInPlay(obj.Board) then
+				sessions.blob = obj
+				return obj
+			end
+		end
+		return nil
+	elseif kind == "lock" then
+		-- a lock that reports IsBroken() is finished — never treat it as live
+		local function lockBoardLive(b)
+			if not looksLikeLockBoard(b) then return false end
+			local broken = false
+			pcall(function() broken = type(b.IsBroken) == "function" and b:IsBroken() == true end)
+			return not broken
+		end
+		if sessions.lock and lockBoardLive((sessions.lock.__renderer or {}).Board) then return sessions.lock end
+		for _, obj in ipairs(gcObjects()) do
+			if looksLikeMinigameSession(obj) and obj.__renderer and lockBoardLive(obj.__renderer.Board) then
+				sessions.lock = obj
+				return obj
+			end
+			if lockBoardLive(obj) then
+				return { __renderer = { Board = obj }, Network = nil }
+			end
+		end
+		return nil
+	elseif kind == "gear" then
+		if sessions.gear and gearSessionInPlay(sessions.gear) then return sessions.gear end
+		sessions.gear = nil
+		-- prefer the MOST RECENT live gear session: older ones belong to gears that
+		-- have already been seated
+		local foundGear
+		for _, obj in ipairs(gcObjects()) do
+			if gearSessionInPlay(obj) then
+				if type(obj.OnTurn) == "function" then obj.__dhubOnTurn = function(d) return obj:OnTurn(d) end end
+				foundGear = obj
+			end
+		end
+		if foundGear then sessions.gear = foundGear; return foundGear end
+		return nil
+	end
+	return nil
+end
+
+-- ============================================================
+-- Dispatcher — solve WHATEVER minigame is on screen
+-- ============================================================
+-- Decide which minigame is open, from (in order of trust):
+--   1. a live session we captured through a hook
+--   2. the "Puzzle" attribute of the generator we are working on
+--   3. what the modules we can find look like
+-- Is a stored session still the live one? A session survives in our table after
+-- its puzzle closes, so "we have a session" is not the same as "that minigame is
+-- on screen right now".
+local function sessionAlive(kind)
+	local s = sessions[kind]
+	if not s then return false end
+	local alive = false
+	pcall(function()
+		-- an explicitly ended session is never live
+		if s.Ended == true then alive = false; return end
+		if kind == "lock" then
+			-- Ask the BOARD, not the UI handle: a lock that reports IsBroken() is
+			-- finished and must stop claiming to be "the puzzle on screen" (that
+			-- hijacked every later minigame). Otherwise it is live whenever a puzzle
+			-- UI is up — checking UI.Parent here used to declare a perfectly live
+			-- lock dead on builds where that reference does not replicate.
+			local renderer = s.__renderer
+			local board = renderer and renderer.Board
+			if not board then alive = false; return end
+			if type(board.IsBroken) == "function" and board:IsBroken() == true then
+				alive = false; return
+			end
+			alive = puzzleGuiOpen()
+		elseif kind == "gear" then
+			if s.Ended == true then alive = false; return end
+			-- Gears count is a hint, not proof. If the attribute is missing or
+			-- unreadable (nil) we must NOT declare a live gear session dead, or the
+			-- gear solver never runs at all on that build. Only a definite 0 does.
+			local hasGears = true
+			local okG, raw = pcall(function() return LocalPlayer:GetAttribute("Gears") end)
+			if okG and type(raw) == "number" and raw <= 0 then hasGears = false end
+			alive = puzzleGuiOpen() and hasGears
+		elseif kind == "blob" then
+			local board = s.Board
+			if not board then alive = false; return end
+			if type(board.IsSolved) == "function" and board:IsSolved() == true then
+				alive = false; return
+			end
+			alive = puzzleGuiOpen()
+		else
+			alive = puzzleGuiOpen()
+		end
+	end)
+	return alive
+end
+
+local function detectOpenPuzzleType(gen)
+	-- 0) Always look for a live session, WITHOUT needing hooks. Do this even when we
+	--    still hold a session of some OTHER type from a puzzle we already finished,
+	--    and keep going until we find one that is genuinely ALIVE: finding a dead
+	--    session must not end the search, or the minigame actually on screen is
+	--    never reached.
+	pcall(function()
+		local kinds = { "lock", "blob", "gear" }
+		for _, kind in ipairs(kinds) do
+			if not sessionAlive(kind) then
+				sessions[kind] = nil
+				discoverSession(kind)
+			end
+		end
+	end)
+	-- 1) hooked or discovered sessions
+	if sessionAlive("lock") then return "lock" end
+	if sessionAlive("gear") then return "gear" end
+	if sessionAlive("blob") then return "blob" end
+	-- A captured dot-grid board is only "the open puzzle" while it is genuinely
+	-- unfinished. This used to accept a solved/leftover board forever, which made
+	-- every later lock, gear and blob puzzle get reported as "flow".
+	if capturedBoard and puzzleGuiOpen() then
+		local usable = false
+		pcall(function()
+			if type(capturedBoard.Size) ~= "number" or type(capturedBoard.Pairs) ~= "table" then return end
+			if type(capturedBoard.IsSolved) == "function" and capturedBoard:IsSolved() == true then
+				-- that grid is finished; forget it so it cannot hijack the dispatcher
+				capturedBoard = nil
+				capturedSession = nil
+				return
+			end
+			usable = true
+		end)
+		if usable then return "flow" end
+	end
+	if capturedBoard and not puzzleGuiOpen() then
+		capturedBoard = nil
+		capturedSession = nil
+	end
+	-- 1b) On a weak executor (no hookfunction, no getgc) none of the session routes
+	--     can find anything, so ask the BOARD MODULES themselves whether they are
+	--     holding an active game. Without this, a perfectly solvable blob or lock
+	--     puzzle was reported as "could not tell which minigame is open".
+	pcall(function()
+		if not sessions.blob then
+			local handle = boardModuleHandle(getMinigameModule("ConnectBoard"))
+			if handle and (looksLikeBlobBoard(handle) or looksLikeBlobBoard(handle.Board)) then
+				sessions.blob = looksLikeBlobBoard(handle) and { Board = handle } or handle
+				if not sessions.blob.Board then sessions.blob.Board = handle end
+			end
+		end
+		if not sessions.lock then
+			local handle = boardModuleHandle(getMinigameModule("LockBoard"))
+			local lb = handle and (looksLikeLockBoard(handle) and handle or (handle.Board and looksLikeLockBoard(handle.Board) and handle.Board))
+			if lb then
+				local broken = false
+				pcall(function() broken = type(lb.IsBroken) == "function" and lb:IsBroken() == true end)
+				if not broken then sessions.lock = handle.__renderer and handle or { __renderer = { Board = lb }, Network = nil } end
+			end
+		end
+		if not sessions.gear then
+			local handle = boardModuleHandle(getMinigameModule("GearClientMinigame"))
+				or boardModuleHandle(getMinigameModule("GearClientMinigame", "GearInput"))
+			if handle then
+				if looksLikeGearSession(handle) then
+					if type(handle.OnTurn) == "function" then handle.__dhubOnTurn = function(d) return handle:OnTurn(d) end end
+					sessions.gear = handle
+				elseif looksLikeGearSession(handle.__session) then
+					local inner = handle.__session
+					if type(inner.OnTurn) == "function" then inner.__dhubOnTurn = function(d) return inner:OnTurn(d) end end
+					sessions.gear = inner
+				end
+			end
+		end
+	end)
+	if sessionAlive("blob") then return "blob" end
+	if sessionAlive("lock") then return "lock" end
+	if sessionAlive("gear") then return "gear" end
+	-- 2) the generator's declared type
+	local declared = gen and generatorPuzzleType(gen)
+	if declared then return declared end
+	declared = genState.current and generatorPuzzleType(genState.current)
+	if declared then return declared end
+	-- 3) a flow board we can find by scanning
+	local board = findLiveBoard()
+	if board then return "flow" end
+	return nil
+end
+
+local function puzzleTypeEnabled(kind)
+	if kind == "flow" then return Config.GenSolveFlow end
+	if kind == "blob" then return Config.GenSolveBlob end
+	if kind == "gear" then return Config.GenSolveGear end
+	if kind == "lock" then return Config.GenSolveLock end
+	return true
+end
+
+-- Solve whatever puzzle is currently open. Returns true if a layer was completed.
+local function solveAnyOpenPuzzle(gen)
+	hookAllMinigames()
+	if Config.GenSolveLock then installLockAntiMiss() end
+	local kind = detectOpenPuzzleType(gen)
+	if not kind then
+		-- Nothing recognisable is on screen. If we just solved something, that is
+		-- simply the puzzle being finished — report it as idle, not as a failure.
+		local justSolved = (genState.lastSolvedAt or 0) > 0 and (tick() - (genState.lastSolvedAt or 0)) < 2
+		if justSolved then
+			genState.lastError = "-"
+			genSetStatus("idle")
+		else
+			genState.lastError = "could not tell which minigame is open"
+		end
+		return false
+	end
+	if not puzzleTypeEnabled(kind) then
+		genState.lastError = (PUZZLE_LABEL[kind] or kind) .. " solving is turned off in the UI"
+		return false
+	end
+	genState.puzzleType = kind
+	genState.lastPuzzleType = PUZZLE_LABEL[kind] or kind
+	if kind == "blob" then return solveBlobPuzzle() end
+	if kind == "gear" then return solveGearPuzzle() end
+	if kind == "lock" then return solveLockPuzzle() end
+	return solveOpenPuzzle() -- "flow" (the original Dot Numberlink solver)
+end
+
 -- ============================================================
 -- Opening a generator
 -- ============================================================
-local function firePrompt(prompt)
+function firePrompt(prompt)
 	if not prompt then return false end
 	local fired = false
 	-- Executor built-in, most reliable (skips the hold).
@@ -1840,7 +2905,25 @@ end
 local function workGenerator(gen)
 	genState.current = gen
 	genState.active = true
-	hookFlowInput() -- start capturing the live board BEFORE the puzzle opens
+	genState.puzzleType = generatorPuzzleType(gen)
+	if genState.puzzleType then
+		genState.lastPuzzleType = PUZZLE_LABEL[genState.puzzleType] or genState.puzzleType
+	end
+	-- Install every minigame hook BEFORE the puzzle opens, whichever type this
+	-- generator happens to be dealing us.
+	hookFlowInput()
+	hookAllMinigames()
+	if Config.GenSolveLock then installLockAntiMiss() end
+
+	-- A gear generator is useless without gears in hand: fetch them first.
+	if genState.puzzleType == "gear" and Config.GenSolveGear and Config.GenGearAutoCollect then
+		if gearsHeld() < 1 then
+			genSetStatus("collecting gears")
+			genState.phase = "moving"
+			collectGears(5)
+		end
+	end
+
 	if not openGenerator(gen) then
 		genState.phase = "idle"
 		genState.current = nil
@@ -1867,8 +2950,22 @@ local function workGenerator(gen)
 			if not openGenerator(gen) then break end
 		else
 			if Config.GenAutoSolve then
-				local ok = solveOpenPuzzle()
-				if not ok then break end
+				-- dispatch to whichever of the four minigames this generator is
+				local ok = solveAnyOpenPuzzle(gen)
+				if not ok then
+					-- A gear generator runs out of gears; go and fetch more and retry
+					if genState.puzzleType == "gear" and Config.GenGearAutoCollect and gearsHeld() < 1 then
+						genSetStatus("out of gears — collecting more")
+						collectGears(5)
+						if gearsHeld() >= 1 then
+							task.wait(0.3)
+						else
+							break
+						end
+					else
+						break
+					end
+				end
 				task.wait(0.6)
 			else
 				genState.phase = "waiting"
@@ -1890,6 +2987,7 @@ end
 -- Generator loops
 -- ============================================================
 local genBusy = false
+local lastGenHookTick = 0
 
 -- "Open the generator I am standing at / nearest, then solve it."
 connections.genautoopen = RunService.Heartbeat:Connect(function()
@@ -1900,7 +2998,17 @@ connections.genautoopen = RunService.Heartbeat:Connect(function()
 	if not puzzleGuiOpen() then
 		if Config.GenAvoidKiller and killerIsNear(Config.GenKillerRange) then return end
 	end
-	local entry = nearestGeneratorEntry(true) -- skip Noli's fake generators
+	-- Prefer a generator whose minigame we are willing to solve; skip Noli's fakes.
+	local entry
+	for _, candidate in ipairs(listGenerators()) do
+		if not candidate.fake then
+			local kind = generatorPuzzleType(candidate.obj)
+			if not kind or puzzleTypeEnabled(kind) then
+				entry = candidate
+				break
+			end
+		end
+	end
 	if not entry then return end
 	if Config.GenAutoOpen and not Config.GenAutoFarm then
 		-- only the nearest one, and only if we're already close to it
@@ -1929,8 +3037,11 @@ connections.genautosolve = RunService.Heartbeat:Connect(function()
 	task.spawn(function()
 		local ok, err = pcall(function()
 			applyPuzzleVisibility()
+			-- re-arm every minigame hook, then solve whatever is actually on screen
 			hookFlowInput()
-			solveOpenPuzzle()
+			hookAllMinigames()
+			if Config.GenSolveLock then installLockAntiMiss() end
+			solveAnyOpenPuzzle(genState.current)
 			genSetStatus("idle")
 		end)
 		if not ok then
@@ -1940,6 +3051,17 @@ connections.genautosolve = RunService.Heartbeat:Connect(function()
 		genState.phase = "idle"
 		genBusy = false
 	end)
+end)
+
+-- Keep the minigame hooks armed from the moment the script loads, so whichever of
+-- the four puzzles the game deals us — even one the player opened by hand — is
+-- captured and solvable.
+connections.genhooks = RunService.Heartbeat:Connect(function()
+	if tick() - (lastGenHookTick or 0) < 3 then return end
+	lastGenHookTick = tick()
+	hookFlowInput()
+	hookAllMinigames()
+	if Config.GenSolveLock then installLockAntiMiss() end
 end)
 
 local solveFailures = 0
@@ -2218,11 +3340,15 @@ end)
 connections.antikb = RunService.Stepped:Connect(function()
 	if not Config.AntiKnockback then return end
 	local hrp = getHRP()
-	if hrp then
-		local v = hrp.Velocity
-		if (v.X * v.X + v.Z * v.Z) > 3600 then
-			pcall(function() hrp.Velocity = Vector3.new(0, v.Y, 0) end)
-		end
+	if not hrp then return end
+	local v
+	local got = pcall(function() v = hrp.Velocity end)
+	-- Velocity can legitimately be nil (fresh character, or a build/executor that
+	-- does not expose it). Indexing it unguarded threw once per frame.
+	if not got or not isVector3(v) then return end
+	local ok, heavy = pcall(function() return (v.X * v.X + v.Z * v.Z) > 3600 end)
+	if ok and heavy then
+		pcall(function() hrp.Velocity = Vector3.new(0, v.Y, 0) end)
 	end
 end)
 
@@ -2282,16 +3408,22 @@ connections.genstatus = RunService.Heartbeat:Connect(function()
 	pcall(function()
 		local gens = listGenerators()
 		local nearest = gens[1]
+		local s = genState.solved
 		local line = "phase: " .. tostring(genState.phase)
 			.. " | " .. tostring(genState.statusText)
-			.. " | layers solved: " .. tostring(genState.layersSolved)
+			.. " | puzzle: " .. tostring(genState.lastPuzzleType)
+			.. " | layers: " .. tostring(genState.layersSolved)
+			.. "\nsolved -> wires: " .. tostring(s.flow)
+			.. " | blobs: " .. tostring(s.blob)
+			.. " | gears: " .. tostring(s.gear)
+			.. " | locks: " .. tostring(s.lock)
 			.. " | generators done: " .. tostring(genState.generatorsDone)
 			.. "\npuzzle open: " .. tostring(puzzleGuiOpen())
-			.. " | board captured: " .. tostring(capturedBoard ~= nil)
+			.. " | gears held: " .. tostring(gearsHeld())
 			.. " | speed: " .. tostring(Config.GenStepDelay) .. "s/step"
 			.. " | last error: " .. tostring(genState.lastError)
 			.. "\ngenerators found: " .. tostring(#gens)
-			.. (nearest and (" | nearest: " .. math.floor(nearest.dist) .. " studs, " .. math.floor(nearest.progress) .. "%" .. (nearest.fake and " (FAKE)" or "")) or "")
+			.. (nearest and (" | nearest: " .. math.floor(nearest.dist) .. " studs, " .. math.floor(nearest.progress) .. "%" .. (nearest.fake and " (FAKE)" or "") .. (generatorPuzzleType(nearest.obj) and (" [" .. (PUZZLE_LABEL[generatorPuzzleType(nearest.obj)] or "?") .. "]") or "")) or "")
 		para:Set({ Title = "Generator status", Content = line })
 	end)
 end)
@@ -2458,6 +3590,66 @@ add(AutomationTab, "CreateSlider", {
 	CurrentValue = Config.GenPairDelay, Flag = "GenPairDelay",
 	Callback = function(v) Config.GenPairDelay = v end,
 })
+add(AutomationTab, "CreateSection", { Name = "Which Minigames To Solve" })
+add(AutomationTab, "CreateParagraph", {
+	Title = "Forsaken has 4 generator minigames",
+	Content = "Since update 5.3.0 each generator deals one of four: Dot Numberlink (7x7 wires), Blob Numberlink (drag blobs to their twin), Gears (collect + spin) and Locks (hit the needle on the mark). Each has its own solver — turn off any you don't want.",
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Solve Dot Numberlink (wires)", CurrentValue = true, Flag = "GenSolveFlow",
+	Callback = function(v) Config.GenSolveFlow = v end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Solve Blob Numberlink (blobs)", CurrentValue = true, Flag = "GenSolveBlob",
+	Callback = function(v) Config.GenSolveBlob = v end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Solve Gears (collect + spin)", CurrentValue = true, Flag = "GenSolveGear",
+	Callback = function(v) Config.GenSolveGear = v end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Solve Locks (lockpick)", CurrentValue = true, Flag = "GenSolveLock",
+	Callback = function(v)
+		Config.GenSolveLock = v
+		if v then installLockAntiMiss() end
+	end,
+})
+add(AutomationTab, "CreateSection", { Name = "Gears & Locks" })
+add(AutomationTab, "CreateToggle", {
+	Name = "Auto Collect Gears", CurrentValue = true, Flag = "GenGearAutoCollect",
+	Callback = function(v) Config.GenGearAutoCollect = v end,
+})
+add(AutomationTab, "CreateSlider", {
+	Name = "Gear Turn Degrees", Range = {1, 90}, Increment = 1, Suffix = "°",
+	CurrentValue = Config.GenGearTurnDegrees, Flag = "GenGearTurnDegrees",
+	Callback = function(v) Config.GenGearTurnDegrees = v end,
+})
+add(AutomationTab, "CreateSlider", {
+	Name = "Gear Turn Delay", Range = {0, 200}, Increment = 1, Suffix = " ms",
+	CurrentValue = Config.GenGearTurnDelay, Flag = "GenGearTurnDelay",
+	Callback = function(v) Config.GenGearTurnDelay = v end,
+})
+add(AutomationTab, "CreateButton", {
+	Name = "Collect Gears Now",
+	Callback = function()
+		task.spawn(function()
+			local ok = collectGears(5)
+			notify("Gears", ok and ("Carrying " .. tostring(gearsHeld()) .. " gear(s)") or "No gears found on the map", 4)
+		end)
+	end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Lock: No Fail Penalty", CurrentValue = true, Flag = "GenLockAntiMiss",
+	Callback = function(v)
+		Config.GenLockAntiMiss = v
+		if v then installLockAntiMiss() end
+	end,
+})
+add(AutomationTab, "CreateSlider", {
+	Name = "Lock Lead Time", Range = {0, 0.1}, Increment = 0.005, Suffix = "s",
+	CurrentValue = Config.GenLockLead, Flag = "GenLockLead",
+	Callback = function(v) Config.GenLockLead = v end,
+})
 add(AutomationTab, "CreateToggle", {
 	Name = "Open Nearest Generator", CurrentValue = false, Flag = "GenAutoOpen",
 	Callback = function(v)
@@ -2534,9 +3726,39 @@ add(AutomationTab, "CreateButton", {
 			return
 		end
 		task.spawn(function()
-			local ok = solveOpenPuzzle()
-			notify("Generator", ok and "Puzzle solved" or ("Couldn't solve: " .. tostring(genState.lastError)), 5)
+			hookFlowInput()
+			hookAllMinigames()
+			local kind = detectOpenPuzzleType(genState.current)
+			local ok = solveAnyOpenPuzzle(genState.current)
+			notify("Generator", ok
+				and ((PUZZLE_LABEL[kind] or "Puzzle") .. " solved")
+				or ("Couldn't solve " .. (PUZZLE_LABEL[kind] or "puzzle") .. ": " .. tostring(genState.lastError)), 5)
 		end)
+	end,
+})
+add(AutomationTab, "CreateButton", {
+	Name = "Solve All 4 Minigame Types (test)",
+	Callback = function()
+		-- Arms every hook and reports which minigames this server is running.
+		hookFlowInput()
+		local hooked = hookAllMinigames()
+		if Config.GenSolveLock then installLockAntiMiss() end
+		local types = {}
+		for _, g in ipairs(listGenerators()) do
+			local kind = generatorPuzzleType(g.obj)
+			local label = kind and (PUZZLE_LABEL[kind] or kind) or "unknown"
+			types[label] = (types[label] or 0) + 1
+		end
+		local parts = {}
+		for label, count in pairs(types) do table.insert(parts, label .. " x" .. count) end
+		table.sort(parts)
+		local text = (#parts > 0) and table.concat(parts, ", ") or "no generators found"
+		notify("Generator", "Minigames in this round: " .. text .. " | hooks armed: " .. tostring(hooked or flowHooked), 6)
+		print("[D Hub] Minigame types this round: " .. text)
+		print("[D Hub] Hooks — flow:" .. tostring(flowHooked)
+			.. " blob:" .. tostring(sessionHooksDone.blob == true)
+			.. " gear:" .. tostring(sessionHooksDone.gear == true)
+			.. " lock:" .. tostring(sessionHooksDone.lock == true))
 	end,
 })
 local genStatusParagraph
@@ -2827,6 +4049,18 @@ getgenv().ForsakenDHub = {
 			"repair remote: " .. (getRepairRemote() and fullName(getRepairRemote()) or "NOT FOUND"),
 			"FlowBoard module: " .. (getMinigameModule("FlowBoard") and "loaded" or "NOT FOUND"),
 			"FlowInput hook installed: " .. tostring(flowHooked) .. " | hookfunction available: " .. tostring(type(hookfunction) == "function"),
+			"minigame hooks -> blob:" .. tostring(sessionHooksDone.blob == true)
+				.. " gear:" .. tostring(sessionHooksDone.gear == true)
+				.. " lock:" .. tostring(sessionHooksDone.lock == true)
+				.. " anti-miss:" .. tostring(lockAntiMissInstalled),
+			"minigame modules -> FlowBoard:" .. tostring(getMinigameModule("FlowBoard") ~= nil)
+				.. " ConnectBoard:" .. tostring(getMinigameModule("ConnectBoard") ~= nil)
+				.. " LockBoard:" .. tostring(getMinigameModule("LockBoard") ~= nil)
+				.. " LockClient:" .. tostring(getMinigameModule("LockClientMinigame") ~= nil),
+			"puzzle detected: " .. tostring(detectOpenPuzzleType(genState.current) or "none")
+				.. " | generator type: " .. tostring(genState.current and generatorPuzzleType(genState.current) or "n/a"),
+			"solved so far -> wires:" .. tostring(genState.solved.flow) .. " blobs:" .. tostring(genState.solved.blob)
+				.. " gears:" .. tostring(genState.solved.gear) .. " locks:" .. tostring(genState.solved.lock),
 			"live board captured: " .. tostring(capturedBoard ~= nil) .. (capturedBoard and (" size=" .. tostring(capturedBoard.Size)) or ""),
 			"PuzzleUI open: " .. tostring(puzzleGuiOpen()),
 			"generators in round: " .. tostring(#listGenerators()) .. " | layers solved: " .. tostring(genState.layersSolved),
@@ -2866,6 +4100,26 @@ getgenv().ForsakenDHub = {
 				print(string.format("[D Hub] generator %s | %.0f%% | %.0f studs%s", fullName(e.obj), e.progress, e.dist, e.fake and " FAKE" or ""))
 			end
 			return listGenerators()
+		end,
+		-- getgenv().ForsakenDHub.gen.solveAny()  -> solve whatever puzzle is on screen
+		solveAny = function()
+			hookFlowInput()
+			hookAllMinigames()
+			return solveAnyOpenPuzzle(genState.current)
+		end,
+		-- getgenv().ForsakenDHub.gen.gears()     -> go and collect gears from the map
+		gears = function(count) return collectGears(count or 5) end,
+		-- getgenv().ForsakenDHub.gen.puzzleType() -> which minigame is open right now
+		puzzleType = function() return detectOpenPuzzleType(genState.current) end,
+		-- getgenv().ForsakenDHub.gen.minigames()  -> which minigames this round is using
+		minigames = function()
+			local out = {}
+			for _, g in ipairs(listGenerators()) do
+				local kind = generatorPuzzleType(g.obj) or "unknown"
+				out[kind] = (out[kind] or 0) + 1
+			end
+			for k, v in pairs(out) do print("[D Hub] " .. (PUZZLE_LABEL[k] or k) .. " x" .. v) end
+			return out
 		end,
 		state = function() return genState end,
 	},
