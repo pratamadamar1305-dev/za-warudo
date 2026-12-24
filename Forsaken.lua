@@ -1,8 +1,8 @@
--- Byte | Forsaken — Rayfield hub
+-- D Hub | Forsaken — Rayfield hub
 -- Client-side utilities for Forsaken. Use an alt account; ESP/stamina are
 -- low-risk, automation/teleport features are obvious to spectators.
-if getgenv().ForsakenByte then
-	getgenv().ForsakenByte.stop()
+if getgenv().ForsakenDHub then
+	getgenv().ForsakenDHub.stop()
 	task.wait(0.4)
 end
 
@@ -14,6 +14,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera = Workspace.CurrentCamera
+local origFov = Camera and Camera.FieldOfView or 70
 
 -- Config (read live by the loops).
 local Config = {
@@ -111,19 +112,31 @@ local function getPrimary(obj)
 	return nil
 end
 
--- Find a RemoteEvent by name substring (recursive, cached, safe).
+-- Remote lookup: build a name->RemoteEvent index once (cheap) and query it,
+-- instead of walking all of ReplicatedStorage on every call. The index is
+-- rebuilt on each 15s cache flush (espUpdate) and at startup.
 local remoteCache = {}
-local function getRemote(sub)
-	if remoteCache[sub] ~= nil then return remoteCache[sub] end
-	local found
+local remoteIndex = {}
+local function rebuildRemoteIndex()
+	remoteIndex = {}
 	pcall(function()
 		for _, v in ipairs(ReplicatedStorage:GetDescendants()) do
-			if v:IsA("RemoteEvent") and v.Name:lower():find(sub:lower(), 1, true) then
-				found = v
-				break
+			if v:IsA("RemoteEvent") then
+				table.insert(remoteIndex, { name = v.Name:lower(), remote = v })
 			end
 		end
 	end)
+end
+local function getRemote(sub)
+	if remoteCache[sub] ~= nil then return remoteCache[sub] end
+	local subL = sub:lower()
+	local found
+	for _, entry in ipairs(remoteIndex) do
+		if entry.name:find(subL, 1, true) then
+			found = entry.remote
+			break
+		end
+	end
 	remoteCache[sub] = found
 	return found
 end
@@ -133,7 +146,7 @@ local function findRemoteLog(sub)
 	local r = getRemote(sub)
 	if r and not loggedRemotes[sub] then
 		loggedRemotes[sub] = true
-		print("[Byte] Remote resolved:", sub, "->", r:GetFullName())
+		print("[D Hub] Remote resolved:", sub, "->", r:GetFullName())
 	end
 	return r
 end
@@ -208,6 +221,7 @@ local function updatePlayerEsp()
 		end
 		local v = espPlayers[player]
 		if v then
+			pcall(function()
 			local hrp = char:FindFirstChild("HumanoidRootPart")
 			local hum = char:FindFirstChildOfClass("Humanoid")
 			if not hrp or not hum then
@@ -246,6 +260,7 @@ local function updatePlayerEsp()
 					end
 				end
 			end
+			end)
 		end
 	end
 	-- Drop stale esp entries whose player left.
@@ -270,6 +285,11 @@ local function setupPlayer(player)
 			playerChars[player] = player.Character
 			onChar(player.Character)
 		end
+		-- Disconnect any previous handlers for this player first so a double
+		-- setup can't leak connections that stop() would never clean up.
+		for _, key in ipairs({ "char_" .. player.UserId, "rem_" .. player.UserId }) do
+			if connections[key] then pcall(function() connections[key]:Disconnect() end) end
+		end
 		connections["char_" .. player.UserId] = player.CharacterAdded:Connect(onChar)
 		connections["rem_" .. player.UserId] = player.CharacterRemoving:Connect(onRem)
 	end)
@@ -290,6 +310,7 @@ local function createGenEsp(obj)
 	bb.Size = UDim2.new(0, 160, 0, 40)
 	bb.StudsOffset = Vector3.new(0, 3, 0)
 	bb.AlwaysOnTop = true
+	bb.Adornee = getPrimary(obj)
 	bb.Parent = obj
 	local label = Instance.new("TextLabel")
 	label.Size = UDim2.new(1, 0, 1, 0)
@@ -347,11 +368,11 @@ local function scanWorld()
 
 	if Config.GeneratorEsp then
 		for obj in pairs(gens) do
-			if not espGenerators[obj] then createGenEsp(obj) end
+			if not espGenerators[obj] then pcall(createGenEsp, obj) end
 		end
 	end
 	for obj, v in pairs(espGenerators) do
-		if not gens[obj] then
+		if not gens[obj] or not Config.GeneratorEsp then
 			pcall(function()
 				if v.hl then v.hl:Destroy() end
 				if v.bb then v.bb:Destroy() end
@@ -362,11 +383,11 @@ local function scanWorld()
 
 	if Config.ItemEsp then
 		for obj in pairs(items) do
-			if not espItems[obj] then createItemEsp(obj) end
+			if not espItems[obj] then pcall(createItemEsp, obj) end
 		end
 	end
 	for obj, v in pairs(espItems) do
-		if not items[obj] then
+		if not items[obj] or not Config.ItemEsp then
 			pcall(function()
 				if v.hl then v.hl:Destroy() end
 				if v.bb then v.bb:Destroy() end
@@ -376,12 +397,13 @@ local function scanWorld()
 	end
 end
 
+local isGeneratorDone -- forward-declared; assigned below (nearestGenerator uses it)
 local function nearestGenerator()
 	local hrp = getHRP()
 	if not hrp then return nil end
 	local best, bestDist = nil, math.huge
 	for _, obj in ipairs(cachedGenerators) do
-		if obj:IsDescendantOf(Workspace) then
+		if obj:IsDescendantOf(Workspace) and not (isGeneratorDone and isGeneratorDone(obj)) then
 			local d = (obj:GetPivot().Position - hrp.Position).Magnitude
 			if d < bestDist then bestDist = d; best = obj end
 		end
@@ -396,7 +418,8 @@ local function getNearestKiller()
 	for p, char in pairs(playerChars) do
 		if isKiller(p, char) then
 			local h = char:FindFirstChild("HumanoidRootPart")
-			if h then
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if h and hum and hum.Health > 0 then
 				local d = (h.Position - hrp.Position).Magnitude
 				if d < bd then bd = d; best = p end
 			end
@@ -412,11 +435,17 @@ end
 -- module (ReplicatedStorage.Systems.Character.Game.Sprinting), NOT in a
 -- NumberValue on the character. Require it once and disable loss + top up.
 local sprintModule
-local sprintLoaded = false
-local lastStaminaRefresh = 0
+local sprintWarned = false
+local lastSprintTry = 0
+-- Snapshot the module's real defaults so release() restores them exactly.
+local origSprintSpeed, origSpeedMult = 26, 26 / 16
+-- Require the Sprinting module, retrying (throttled) until it exists instead of
+-- caching the first failure forever. Returns true once the module is available.
 local function loadSprintModule()
-	if sprintLoaded then return sprintModule ~= nil end
-	sprintLoaded = true
+	if sprintModule then return true end
+	local now = tick()
+	if now - lastSprintTry < 1.5 then return false end
+	lastSprintTry = now
 	local ok, mod = pcall(function()
 		local s = ReplicatedStorage:FindFirstChild("Systems")
 		local c = s and s:FindFirstChild("Character")
@@ -427,17 +456,36 @@ local function loadSprintModule()
 	end)
 	if ok and type(mod) == "table" then
 		sprintModule = mod
+		pcall(function()
+			if sprintModule.SprintSpeed then origSprintSpeed = sprintModule.SprintSpeed end
+			local m = sprintModule.__speedMultiplier
+			if m and m:IsA("ValueBase") then origSpeedMult = m.Value end
+		end)
+		sprintWarned = false
+		return true
 	else
 		sprintModule = nil
-		warn("[Byte] Sprinting module not found — Infinite Stamina needs an executor that supports require (Delta/KRNL/CodeX/Velocity).")
+		if not sprintWarned then
+			sprintWarned = true
+			warn("[D Hub] Sprinting module not found — Infinite Stamina needs an executor that supports require (Delta/KRNL/CodeX/Velocity).")
+		end
+		return false
 	end
-	return sprintModule ~= nil
 end
+-- Disable loss + fully refill. We also neutralise the module's own clamps/penalty
+-- (StaminaCap, timeUntilStaminaRecovers, isSpeedLocked, StaminaPenaltyActive) so
+-- the refill is NOT immediately capped back down — that cap is what made stamina
+-- appear to "decrease" when the toggle was on.
 local function applyStamina()
 	if not sprintModule then return end
 	pcall(function()
+		local char = LocalPlayer.Character
 		sprintModule.StaminaLossDisabled = true
-		if sprintModule.MaxStamina then sprintModule.Stamina = sprintModule.MaxStamina end
+		sprintModule.timeUntilStaminaRecovers = 0
+		sprintModule.StaminaCap = nil
+		sprintModule.isSpeedLocked = false
+		sprintModule.Stamina = sprintModule.MaxStamina or 100
+		if char then pcall(function() char:SetAttribute("StaminaPenaltyActive", nil) end) end
 		if sprintModule.StaminaChanged then pcall(function() sprintModule.StaminaChanged:Fire() end) end
 	end)
 end
@@ -454,24 +502,38 @@ local function releaseStamina()
 end
 local function releaseSpeed()
 	pcall(function()
-		if not sprintModule then return end
-		if sprintModule.SprintSpeed then sprintModule.SprintSpeed = 26 end
-		local mult = sprintModule.__speedMultiplier
-		if mult and mult:IsA("ValueBase") then mult.Value = 26 / 16 end
+		if sprintModule then
+			if sprintModule.SprintSpeed then sprintModule.SprintSpeed = origSprintSpeed end
+			local mult = sprintModule.__speedMultiplier
+			if mult and mult:IsA("ValueBase") then mult.Value = origSpeedMult end
+		end
+		-- The speed loop also pins Humanoid.WalkSpeed directly; restore that too
+		-- or the boosted speed sticks forever after toggling off.
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then hum.WalkSpeed = 16 end
 	end)
 end
 
 local function applyHitbox()
+	-- Recompute from the recorded ORIGINAL size every call so changing the
+	-- Hitbox Size slider actually resizes already-expanded parts (previously
+	-- only newly-seen parts grew; slider changes did nothing).
+	local delta = Vector3.new(Config.HitboxSize, Config.HitboxSize, Config.HitboxSize)
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p ~= LocalPlayer then
 			local char = p.Character
 			if char then
 				for _, part in ipairs(char:GetDescendants()) do
-					if part:IsA("BasePart") and not originalSizes[part] then
-						originalSizes[part] = part.Size
-						pcall(function()
-							part.Size = part.Size + Vector3.new(Config.HitboxSize, Config.HitboxSize, Config.HitboxSize)
-						end)
+					if part:IsA("BasePart") then
+						if not originalSizes[part] then
+							originalSizes[part] = part.Size
+						end
+						local target = originalSizes[part] + delta
+						if part.Size ~= target then
+							local ok = pcall(function() part.Size = target end)
+							if not ok then originalSizes[part] = nil end -- destroyed part: prune
+						end
 					end
 				end
 			end
@@ -518,6 +580,7 @@ connections.espUpdate = RunService.Heartbeat:Connect(function()
 	if tick() - lastRemoteFlush > 15 then
 		lastRemoteFlush = tick()
 		remoteCache = {}
+		rebuildRemoteIndex()
 	end
 end)
 
@@ -556,7 +619,7 @@ connections.noclip = RunService.Stepped:Connect(function()
 	if not char then return end
 	for _, part in ipairs(char:GetDescendants()) do
 		if part:IsA("BasePart") and part.CanCollide then
-			noclipOrig[part] = true
+			noclipOrig[part] = part.CanCollide
 			part.CanCollide = false
 		end
 	end
@@ -564,10 +627,7 @@ end)
 
 connections.stamina = RunService.Heartbeat:Connect(function()
 	if not Config.InfiniteStamina then return end
-	if not loadSprintModule() then
-		lastStaminaRefresh = tick()
-		return
-	end
+	if not loadSprintModule() then return end
 	applyStamina()
 end)
 
@@ -587,7 +647,7 @@ end)
 
 local solveFailures = 0
 local lastSolveFire = 0
-local function isGeneratorDone(gen)
+isGeneratorDone = function(gen)
 	local ok, done = pcall(function()
 		if gen:GetAttribute("Done") == true then return true end
 		if gen:GetAttribute("Completed") == true then return true end
@@ -597,9 +657,11 @@ local function isGeneratorDone(gen)
 	return ok and done == true
 end
 local function getRepairRemote()
+	-- Specific names only: a bare "Generator" substring could match an
+	-- unrelated remote and firing it with a generator would be wrong/no-op.
 	return findRemoteLog("RepairGenerator") or findRemoteLog("RepairGen")
-		or findRemoteLog("Repair") or findRemoteLog("Generator")
 		or findRemoteLog("CompleteGenerator") or findRemoteLog("SolveGenerator")
+		or findRemoteLog("Repair")
 end
 -- Auto Solve: fire the repair remote while you stand next to a generator. No teleport.
 connections.autosolve = RunService.Heartbeat:Connect(function()
@@ -660,10 +722,12 @@ connections.autopickup = RunService.Heartbeat:Connect(function()
 	end
 end)
 
+local lastBlockFire = 0
 connections.autoblock = RunService.Heartbeat:Connect(function()
 	if not Config.AutoBlock then return end
 	local killer, dist = getNearestKiller()
-	if killer and dist <= Config.AutoBlockRange then
+	if killer and dist <= Config.AutoBlockRange and tick() - lastBlockFire > 0.4 then
+		lastBlockFire = tick()
 		pcall(function()
 			local block = findRemoteLog("Block")
 			if block then block:FireServer() end
@@ -687,18 +751,26 @@ connections.hitbox = RunService.Heartbeat:Connect(function()
 	applyHitbox()
 end)
 
+local lastAuraFire = 0
 connections.killaura = RunService.Heartbeat:Connect(function()
 	if not Config.KillAura then return end
+	-- Only attack when WE are the killer, otherwise this would hit our own
+	-- survivor teammates.
+	if not isKiller(LocalPlayer, LocalPlayer.Character) then return end
 	local hrp = getHRP()
 	if not hrp then return end
+	if tick() - lastAuraFire <= 0.4 then return end
 	for p, char in pairs(playerChars) do
 		if not isKiller(p, char) then
 			local h = char:FindFirstChild("HumanoidRootPart")
-			if h and (h.Position - hrp.Position).Magnitude <= Config.KillAuraRange then
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if h and hum and hum.Health > 0 and (h.Position - hrp.Position).Magnitude <= Config.KillAuraRange then
+				lastAuraFire = tick()
 				pcall(function()
 					local atk = findRemoteLog("Attack") or findRemoteLog("Slash") or findRemoteLog("M1")
 					if atk then atk:FireServer(p) end
 				end)
+				break
 			end
 		end
 	end
@@ -715,13 +787,34 @@ end)
 -- ============================================================
 -- UI (Rayfield)
 -- ============================================================
-Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+local _rfOk, _rf = pcall(function()
+	local f = loadstring(game:HttpGet("https://sirius.menu/rayfield"))
+	if not f then error("Rayfield loadstring failed") end
+	return f()
+end)
+if _rfOk and _rf then
+	Rayfield = _rf
+else
+	-- Loops above already started; don't die here. Fall back to a no-op UI so
+	-- setup + the getgenv API still register (features remain toggleable via
+	-- getgenv().ForsakenDHub.Config) and unload still works.
+	warn("[D Hub] Rayfield failed to load (" .. tostring(_rf) .. ") - UI disabled, core loops + API still active. Check internet/executor HttpGet access.")
+	local _stubTab = {}
+	for _, _m in ipairs({ "CreateSection", "CreateToggle", "CreateSlider", "CreateButton", "CreateColorPicker", "CreateParagraph" }) do
+		_stubTab[_m] = function() end
+	end
+	local _stubWindow = { CreateTab = function() return _stubTab end }
+	Rayfield = {
+		Notify = function() end,
+		CreateWindow = function() return _stubWindow end,
+	}
+end
 
 local Window = Rayfield:CreateWindow({
-	Name = "Byte | Forsaken",
-	LoadingTitle = "Byte Forsaken",
+	Name = "D Hub | Forsaken",
+	LoadingTitle = "D Hub Forsaken",
 	LoadingSubtitle = "Rayfield Hub",
-	ConfigurationSaving = { Enabled = true, FolderName = "ByteForsaken", FileName = "Config" },
+	ConfigurationSaving = { Enabled = true, FolderName = "DHubForsaken", FileName = "Config" },
 	KeySystem = false,
 })
 
@@ -834,6 +927,7 @@ add(AutomationTab, "CreateButton", {
 	Name = "Collect Nearest Item",
 	Callback = function()
 		local hrp = getHRP()
+		if not hrp then notify("Collect", "No character (respawn first)", 3); return end
 		local nearest, nd = nil, math.huge
 		for _, item in ipairs(cachedItems) do
 			if item:IsDescendantOf(Workspace) then
@@ -961,15 +1055,15 @@ add(MiscTab, "CreateButton", {
 	end,
 })
 add(MiscTab, "CreateParagraph", {
-	Title = "Byte | Forsaken",
+	Title = "D Hub | Forsaken",
 	Content = "Rayfield hub. ESP + stamina are low-risk; automation, noclip, teleport and kill-aura are obvious. Use an alt + private server.",
 })
 add(MiscTab, "CreateButton", {
 	Name = "Unload Script",
-	Callback = function()
-		if getgenv().ForsakenByte then getgenv().ForsakenByte.stop() end
-		notify("Unload", "Forsaken script stopped", 4)
-	end,
+		Callback = function()
+			notify("Unload", "Forsaken script stopped", 4)
+			if getgenv().ForsakenDHub then getgenv().ForsakenDHub.stop() end
+		end,
 })
 
 -- ============================================================
@@ -980,11 +1074,13 @@ connections.playerAdded = Players.PlayerAdded:Connect(setupPlayer)
 connections.localChar = LocalPlayer.CharacterAdded:Connect(loadSprintModule)
 
 scanWorld()
+rebuildRemoteIndex()
 loadSprintModule()
 
-getgenv().ForsakenByte = {
+getgenv().ForsakenDHub = {
 	Config = Config,
 	stop = function()
+		pcall(function() if Window and Window.Destroy then Window:Destroy() end end)
 		for _, c in pairs(connections) do
 			pcall(function() if c and c.Disconnect then c:Disconnect() end end)
 		end
@@ -1003,11 +1099,11 @@ getgenv().ForsakenByte = {
 			releaseStamina()
 			releaseSpeed()
 			restoreNoclip()
-			Camera.FieldOfView = 70
+			Camera.FieldOfView = origFov
 		end)
-		getgenv().ForsakenByte = nil
+		getgenv().ForsakenDHub = nil
 	end,
 }
 
-notify("Byte | Forsaken", "Loaded. Toggle features in the tabs.", 5)
-print("[Byte] Forsaken loaded. API: getgenv().ForsakenByte")
+notify("D Hub | Forsaken", "Loaded. Toggle features in the tabs.", 5)
+print("[D Hub] Forsaken loaded. API: getgenv().ForsakenDHub")
