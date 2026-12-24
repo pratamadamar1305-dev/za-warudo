@@ -50,6 +50,7 @@ local C = {
 	lastWarn = 0,
 	cooldown = 0,
 	failed = {},
+	pool = nil,
 	hintFor = nil,
 	computed = nil,
 	lastFen = nil,
@@ -73,6 +74,26 @@ local function fetchText(url)
 	end
 	local ok, body = pcall(function() return game:HttpGet(url) end)
 	if ok and typeof(body) == "string" and body ~= "" then return body end
+	return nil
+end
+
+local function decodeJson(body)
+	local ok, data = pcall(function() return http:JSONDecode(body) end)
+	if ok and type(data) == "table" then return data end
+	return nil
+end
+
+local function postJson(url, bodyTable)
+	if typeof(request) ~= "function" then return nil end
+	local ok, r = pcall(request, {
+		Url = url,
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = http:JSONEncode(bodyTable),
+	})
+	if ok and type(r) == "table" and typeof(r.Body) == "string" and r.Body ~= "" then
+		return decodeJson(r.Body)
+	end
 	return nil
 end
 
@@ -252,12 +273,6 @@ local function inferEp(oldPos, newPos, moverColor)
 	return nil
 end
 
-local function decodeJson(body)
-	local ok, data = pcall(function() return http:JSONDecode(body) end)
-	if ok and type(data) == "table" then return data end
-	return nil
-end
-
 local function normEval(v)
 	if v == nil then return nil end
 	if type(v) == "number" then return math.abs(v) > 10 and v / 100 or v end
@@ -279,72 +294,216 @@ local function isUci(s)
 	return typeof(s) == "string" and s:match("^%a[1-8][a-h][1-8][%a]?$") ~= nil
 end
 
--- 4-provider chain, every result validated as a real UCI move.
--- Lichess (deep cache) -> stockfish.online v2 (max depth 15) -> chess-api.com -> chessdb.cn
-local function cloudBest(fen, depth)
-	local enc = http:UrlEncode(fen)
-	local d = math.clamp(depth or 15, 5, 15)
-
-	local j = decodeJson(fetchText("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=1") or "")
-	if j and type(j.pvs) == "table" and j.pvs[1] and type(j.pvs[1].moves) == "string" then
-		local coord = j.pvs[1].moves:match("%S+")
+local function findUci(t, depth)
+	if type(t) ~= "table" or depth > 4 then return nil end
+	for _, k in ipairs({ "move", "bestMove", "bestmove", "uci" }) do
+		local v = t[k]
+		if type(v) == "string" then
+			local coord = isUci(v) and v or firstToken(v)
+			if isUci(coord) then return coord end
+		end
+	end
+	if type(t.from) == "string" and type(t.to) == "string" then
+		local coord = t.from .. t.to
 		if isUci(coord) then
-			local eval = nil
-			if j.pvs[1].cp then eval = j.pvs[1].cp / 100
-			elseif j.pvs[1].mate then eval = "#" .. tostring(j.pvs[1].mate) end
-			return { coord = coord, eval = eval, source = "Stockfish Cloud (Lichess d" .. tostring(j.depth or "?") .. ")", depth = tonumber(j.depth) or 0 }
+			if type(t.promotion) == "string" and #t.promotion == 1 then coord = coord .. t.promotion end
+			return coord
 		end
 	end
-
-	local data = decodeJson(fetchText("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. d) or "")
-	if data and data.success then
-		local coord = firstToken(data.bestmove)
-		if isUci(coord) then
-			return {
-				coord = coord,
-				eval = data.mate and ("#" .. tostring(data.mate)) or normEval(data.evaluation or data.eval),
-				line = type(data.continuation) == "string" and data.continuation or nil,
-				source = "Stockfish Cloud d" .. d,
-				depth = d,
-			}
+	for _, k in ipairs({ "pv", "line" }) do
+		local v = t[k]
+		if type(v) == "table" and isUci(v[1]) then return v[1] end
+		if type(v) == "string" then
+			local m = v:match("%S+")
+			if isUci(m) then return m end
 		end
 	end
-
-	if typeof(request) == "function" then
-		local ok, r = pcall(request, {
-			Url = "https://chess-api.com/v1",
-			Method = "POST",
-			Headers = { ["Content-Type"] = "application/json" },
-			Body = http:JSONEncode({ fen = fen, depth = d }),
-		})
-		if ok and type(r) == "table" and typeof(r.Body) == "string" and r.Body ~= "" then
-			local c = decodeJson(r.Body)
-			if c then
-				local coord = isUci(c.move) and c.move or firstToken(c.bestmove)
-				if isUci(coord) then
-					local eval = nil
-					if c.mate then eval = "#" .. tostring(c.mate)
-					elseif type(c.eval) == "number" then eval = c.eval
-					elseif type(c.evaluation) == "number" then eval = c.evaluation
-					elseif type(c.centipawns) == "number" then eval = c.centipawns / 100 end
-					local line = nil
-					if type(c.continuation) == "string" then line = c.continuation
-					elseif type(c.pv) == "table" then line = table.concat(c.pv, " ") end
-					return { coord = coord, eval = eval, line = line, source = "Stockfish 17 (chess-api)", depth = tonumber(c.depth) or d }
-				end
-			end
+	for _, v in pairs(t) do
+		if type(v) == "table" then
+			local coord = findUci(v, depth + 1)
+			if coord then return coord end
 		end
 	end
-
-	local b = decodeJson(fetchText("https://www.chessdb.cn/cdb.php?action=querypv&board=" .. enc .. "&json=1") or "")
-	if b and b.status == "ok" and type(b.pv) == "table" and isUci(b.pv[1]) then
-		local eval = nil
-		if type(b.score) == "number" and math.abs(b.score) < 1000 then eval = b.score / 100 end
-		return { coord = b.pv[1], eval = eval, line = table.concat(b.pv, " "), source = "ChessDB d" .. tostring(b.depth or "?"), depth = tonumber(b.depth) or 0 }
-	end
-
 	return nil
 end
+
+local function findNum(t, keys, depth)
+	if type(t) ~= "table" or depth > 4 then return nil end
+	for _, k in ipairs(keys) do
+		local v = t[k]
+		if type(v) == "number" then return v end
+		if type(v) == "string" then
+			local n = tonumber(v)
+			if n then return n end
+		end
+	end
+	for _, v in pairs(t) do
+		if type(v) == "table" then
+			local n = findNum(v, keys, depth + 1)
+			if n then return n end
+		end
+	end
+	return nil
+end
+
+local function findLine(t, depth)
+	if type(t) ~= "table" or depth > 4 then return nil end
+	for _, k in ipairs({ "continuation", "continuationArr", "pv", "line" }) do
+		local v = t[k]
+		if type(v) == "string" and v ~= "" then return v end
+		if type(v) == "table" and type(v[1]) == "string" then return table.concat(v, " ") end
+	end
+	for _, v in pairs(t) do
+		if type(v) == "table" then
+			local line = findLine(v, depth + 1)
+			if line then return line end
+		end
+	end
+	return nil
+end
+
+local function genericCandidate(data, source, defaultDepth, failed)
+	if type(data) ~= "table" then return nil end
+	local coord = findUci(data, 0)
+	if not coord or failed[coord] then return nil end
+	local d = findNum(data, { "depth" }, 0) or defaultDepth
+	local eval = nil
+	local mate = findNum(data, { "mate" }, 0)
+	if mate and mate ~= 0 then
+		eval = "#" .. tostring(mate)
+	else
+		local ev = findNum(data, { "eval", "evaluation", "centipawns" }, 0)
+		if ev then eval = normEval(ev) end
+	end
+	return { coord = coord, eval = eval, line = findLine(data, 0), source = source .. " d" .. tostring(d), depth = d }
+end
+
+-- ===================== UNIFIED ENGINE CORE =====================
+-- GATHER providers (clock-gated) -> SORT (depth desc, provider rank asc)
+-- -> SELECT first non-rejected from pool (rejection retries instantly, no refetch)
+
+local function finishPool(list)
+	table.sort(list, function(a, b)
+		local da, db = a.depth or 0, b.depth or 0
+		if da ~= db then return da > db end
+		return (a.rank or 9) < (b.rank or 9)
+	end)
+	return list
+end
+
+local function gather(fen, depth, failed, ms)
+	ms = ms or 60000
+	local enc = http:UrlEncode(fen)
+	local d = math.clamp(depth or 15, 5, 15)
+	local list = {}
+	local function take(c, rank)
+		if c and isUci(c.coord) and not failed[c.coord] then
+			c.rank = rank
+			list[#list + 1] = c
+		end
+	end
+	local function deepest()
+		local m = 0
+		for _, c in ipairs(list) do
+			local cd = c.depth or 0
+			if cd > m then m = cd end
+		end
+		return m
+	end
+
+	-- 1) Lichess cached evals: depth 30-65, instant on known positions
+	local j = decodeJson(fetchText("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=1") or "")
+	if j and type(j.pvs) == "table" and j.pvs[1] and type(j.pvs[1].moves) == "string" then
+		local eval = nil
+		if j.pvs[1].cp then eval = j.pvs[1].cp / 100
+		elseif type(j.pvs[1].mate) == "number" and j.pvs[1].mate ~= 0 then eval = "#" .. tostring(j.pvs[1].mate) end
+		take({ coord = j.pvs[1].moves:match("%S+"), eval = eval, source = "Stockfish (Lichess)", depth = tonumber(j.depth) or 0 }, 1)
+	end
+	if deepest() >= 24 then return finishPool(list) end
+
+	-- 2) ChessDB deep book/cloud lines (often depth 40+)
+	local b = decodeJson(fetchText("https://www.chessdb.cn/cdb.php?action=querypv&board=" .. enc .. "&json=1") or "")
+	if b and b.status == "ok" and type(b.pv) == "table" and type(b.pv[1]) == "string" then
+		local eval = nil
+		if type(b.score) == "number" and math.abs(b.score) < 1000 then eval = b.score / 100 end
+		take({ coord = b.pv[1], eval = eval, line = table.concat(b.pv, " "), source = "ChessDB", depth = tonumber(b.depth) or 0 }, 2)
+	end
+	if deepest() >= 24 then return finishPool(list) end
+
+	-- 3) stockfish.online v2: reliable floor, max depth 15
+	local data = decodeJson(fetchText("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. d) or "")
+	if data and data.success then
+		take({
+			coord = firstToken(data.bestmove),
+			eval = data.mate and ("#" .. tostring(data.mate)) or normEval(data.evaluation or data.eval),
+			line = type(data.continuation) == "string" and data.continuation or nil,
+			source = "Stockfish Cloud d" .. d,
+			depth = d,
+		}, 3)
+	end
+
+	-- 4) Stockfish 19 deep API (depth up to 20), only when clock allows
+	if ms >= 35000 and deepest() < 20 then
+		local dAws = math.min(d + 5, 20)
+		take(genericCandidate(postJson("https://engine.aws-prac-route53.com/v1", {
+			fen = fen,
+			depth = dAws,
+			maxThinkingTime = math.min(4000, math.max(1200, math.floor(ms / 10))),
+		}), "Stockfish 19 deep", dAws, failed), 4)
+	end
+	if deepest() >= 24 then return finishPool(list) end
+
+	-- 5) chess-api.com (Stockfish 19, depth up to 18), long clocks only
+	if ms >= 180000 and deepest() < 18 then
+		local dApi = math.min(d + 3, 18)
+		take(genericCandidate(postJson("https://chess-api.com/v1", {
+			fen = fen,
+			depth = dApi,
+		}), "Stockfish 19 (chess-api)", dApi, failed), 5)
+	end
+
+	-- 6) pixelcubed (depth up to 25), very long clocks only
+	if ms >= 300000 and deepest() < 25 then
+		local dPix = math.min(d + 10, 25)
+		take(genericCandidate(postJson("https://stockfish.pixelcubed.com/analyze", {
+			fen = fen,
+			depth = dPix,
+			multiPV = 1,
+		}), "Stockfish deep", dPix, failed), 6)
+	end
+
+	return finishPool(list)
+end
+
+local function ensurePool(fen, depth, failed, ms)
+	local p = C.pool
+	if p and p.fen == fen and p.depth == depth and #p.list > 0 then
+		return p.list
+	end
+	local list = gather(fen, depth, failed, ms)
+	C.pool = { fen = fen, depth = depth, list = list }
+	return list
+end
+
+local function selectFromPool(fen, depth, failed, ms)
+	local list = ensurePool(fen, depth, failed, ms)
+	for _, c in ipairs(list) do
+		if not failed[c.coord] then
+			return c
+		end
+	end
+	return nil
+end
+
+local function poolExhausted()
+	local p = C.pool
+	if not p or #p.list == 0 then return false end
+	for _, c in ipairs(p.list) do
+		if not C.failed[c.coord] then return false end
+	end
+	return true
+end
+-- ===============================================================
 
 local AppCache
 local function getApp()
@@ -576,17 +735,21 @@ local function drawHint(move)
 		end
 	end
 	local squares = getSquares()
-	for _, idx in ipairs({ move.from, move.to }) do
-		local fr = squareFrame(idx)
-		if fr and squares then
-			local f = Instance.new("Frame")
-			f.BackgroundTransparency = 0.45
-			f.BackgroundColor3 = Color3.fromRGB(80, 255, 120)
-			f.Size = fr.Size
-			f.Position = fr.Position
-			f.ZIndex = 10
-			f.Parent = squares
-			hintFrames[#hintFrames + 1] = f
+	if squares then
+		local sp = squares.AbsolutePosition
+		for _, idx in ipairs({ move.from, move.to }) do
+			local fr = squareFrame(idx)
+			if fr then
+				local fp, fs = fr.AbsolutePosition, fr.AbsoluteSize
+				local f = Instance.new("Frame")
+				f.BackgroundTransparency = 0.45
+				f.BackgroundColor3 = Color3.fromRGB(80, 255, 120)
+				f.Position = UDim2.fromOffset(fp.X - sp.X, fp.Y - sp.Y)
+				f.Size = UDim2.fromOffset(fs.X, fs.Y)
+				f.ZIndex = 10
+				f.Parent = squares
+				hintFrames[#hintFrames + 1] = f
+			end
 		end
 	end
 	C.hintFor = moveId(move)
@@ -598,19 +761,18 @@ local function maybeHint(move)
 	end
 end
 
-local function analyze(fen, text, ourColor, failed, depth)
-	local best = cloudBest(fen, depth or Config.stockfishDepth)
-	if not best then return nil end
-	if failed[best.coord] then return nil end
-	local move = moveFromUci(best.coord, text)
+local function analyze(fen, text, ourColor, failed, depth, ms)
+	local c = selectFromPool(fen, depth, failed, ms)
+	if not c then return nil end
+	local move = moveFromUci(c.coord, text)
 	if not move then
-		failed[best.coord] = true
+		failed[c.coord] = true
 		return nil
 	end
 	if failed[moveId(move)] then return nil end
-	local eval = best.eval
+	local eval = c.eval
 	if ourColor == 1 and type(eval) == "number" then eval = -eval end
-	return { move = move, uci = best.coord, eval = eval, line = best.line, source = best.source, fen = fen }
+	return { move = move, uci = c.coord, eval = eval, line = c.line, source = c.source, fen = fen }
 end
 
 local function evalText(v)
@@ -665,12 +827,13 @@ end
 
 local function sendSessionMove(s, move, uci)
 	local app = getApp()
+	local before = #(s.ucis or {})
 	local ok, err = pcall(function() return app.onBoardMove(move.from, move.to, move.promo or 0, false) end)
 	if not ok then
 		warn("[RoChess] onBoardMove error: " .. tostring(err))
 		return false
 	end
-	C.awaitingPly = #(s.ucis or {}) + 1
+	C.awaitingPly = before + 1
 	C.awaitingSince = os.clock()
 	print("[RoChess] sent " .. uci)
 	return true
@@ -688,6 +851,17 @@ local function ourTurnIn(s, fen)
 		C.color = fenTurn == "w" and 0 or 1
 	end
 	return turn
+end
+
+local function handleAnalyzeFail()
+	if poolExhausted() then
+		ui.setStatus("Engine moves rejected by game, waiting...")
+		C.cooldown = os.clock() + 5
+	else
+		warn("[RoChess] cloud analysis failed, retrying")
+		C.cooldown = os.clock() + 2.5
+		ui.setStatus("Cloud failed, retrying...")
+	end
 end
 
 local function sessionTick(s, fen, force)
@@ -758,12 +932,11 @@ local function sessionTick(s, fen, force)
 		end
 	end
 
+	local ms = myClockMs(s) or 60000
 	ui.setStatus("Thinking | Stockfish d" .. tostring(pickDepth(s)) .. "...")
-	local best = analyze(fen, text, ourColor, C.failed, pickDepth(s))
+	local best = analyze(fen, text, ourColor, C.failed, pickDepth(s), ms)
 	if not best then
-		warn("[RoChess] cloud analysis failed, retrying")
-		C.cooldown = os.clock() + 2.5
-		ui.setStatus("Cloud failed, retrying...")
+		handleAnalyzeFail()
 		return
 	end
 	C.computed = best
@@ -855,12 +1028,11 @@ local function guiOurTurn(text, force)
 		return
 	end
 	local turn = C.color or 0
-	ui.setStatus((C.autoplay and "Autoplay ON" or "Thinking") .. " | querying Stockfish d" .. tostring(Config.stockfishDepth) .. "...")
+	ui.setStatus((C.autoplay and "Autoplay ON" or "Thinking") .. " | querying Stockfish...")
 	local fen = boardToFen(text, turn, C.ep)
-	local best = analyze(fen, text, turn, C.failed, Config.stockfishDepth)
+	local best = analyze(fen, text, turn, C.failed, Config.stockfishDepth, 600000)
 	if not best then
-		C.cooldown = os.clock() + 2.5
-		ui.setStatus("Cloud failed, retrying...")
+		handleAnalyzeFail()
 		return
 	end
 	local expected = applyMove(text, best.move)
@@ -918,6 +1090,17 @@ local function guiTick()
 	end
 end
 
+local function enterMode(mode)
+	if C.mode ~= mode then
+		C.mode = mode
+		C.computed, C.computedG, C.awaitingPly, C.lastFen = nil, nil, nil, nil
+		C.guiState, C.lastBoard, C.expected = "boot", "", nil
+		C.failed = {}
+		C.cooldown = 0
+		C.pool = nil
+	end
+end
+
 local function tick()
 	local app = getApp()
 	local s = app and type(app.session) == "table" and app.session or nil
@@ -926,27 +1109,16 @@ local function tick()
 	end
 	local fen = s and getFen(s)
 	if s and fen and app and type(app.onBoardMove) == "function" then
-		if C.mode ~= "session" then
-			C.mode = "session"
-			C.computed, C.awaitingPly, C.lastFen = nil, nil, nil
-			C.guiState, C.lastBoard, C.expected = "boot", "", nil
-		end
+		enterMode("session")
 		sessionTick(s, fen, false)
 		return
 	end
 	if getSquares() then
-		if C.mode ~= "gui" then
-			C.mode = "gui"
-			C.computed, C.awaitingPly, C.lastFen = nil, nil, nil
-			C.guiState, C.lastBoard, C.expected = "boot", "", nil
-		end
+		enterMode("gui")
 		guiTick()
 		return
 	end
-	if C.mode ~= "none" then
-		C.mode = "none"
-		clearHint()
-	end
+	enterMode("none")
 	if os.clock() - C.lastWarn > 5 then
 		C.lastWarn = os.clock()
 		warn("[RoChess] waiting for a match | App=" .. tostring(app ~= nil) .. " session=" .. tostring(s ~= nil) .. " ChessUI=" .. tostring(playerGui:FindFirstChild("ChessUI") ~= nil))
@@ -975,9 +1147,10 @@ local function dump()
 	if fr then
 		for _, d in ipairs(fr:GetChildren()) do kids[#kids + 1] = d.Name .. ":" .. d.ClassName end
 	end
+	local poolInfo = C.pool and (#C.pool.list .. " candidates") or "none"
 	warn("DUMP App=" .. tostring(app ~= nil) .. " session=" .. tostring(s ~= nil)
 		.. " over=" .. tostring(s and s.over) .. " squares=" .. tostring(squares ~= nil)
-		.. " color=" .. tostring(C.color) .. " S30=[" .. table.concat(kids, ",") .. "]")
+		.. " color=" .. tostring(C.color) .. " pool=" .. poolInfo .. " S30=[" .. table.concat(kids, ",") .. "]")
 end
 
 local function rescan()
@@ -985,6 +1158,8 @@ local function rescan()
 	C.computed, C.computedG, C.awaitingPly, C.lastFen = nil, nil, nil, nil
 	C.lastBoard, C.expected, C.guiState, C.ep = "", nil, "boot", nil
 	C.failed = {}
+	C.cooldown = 0
+	C.pool = nil
 	C.mode = "boot"
 	clearHint()
 	ui.setStatus("Rescanning...")
@@ -1052,7 +1227,7 @@ local function mountUi()
 	local window = safe(rayfield.CreateWindow, rayfield, {
 		Name = "RoChess - Stockfish Bot",
 		LoadingTitle = "RoChess",
-		LoadingSubtitle = "Stockfish autopilot",
+		LoadingSubtitle = "Unified engine pipeline",
 		ConfigurationSaving = { Enabled = false },
 		KeySystem = false,
 	})
@@ -1075,13 +1250,13 @@ local function mountUi()
 		end,
 	})
 	safe(tab.CreateSlider, tab, {
-		Name = "Stockfish Depth (max 15 cloud)",
+		Name = "Strength (5-15)",
 		Range = { 5, 15 },
 		Increment = 1,
 		CurrentValue = Config.stockfishDepth,
 		Callback = function(v)
 			Config.stockfishDepth = v
-			C.computed, C.computedG = nil, nil
+			C.computed, C.computedG, C.pool = nil, nil, nil
 		end,
 	})
 	safe(tab.CreateButton, tab, { Name = "Hint Now", Callback = requestHintNow })
@@ -1089,7 +1264,7 @@ local function mountUi()
 	safe(tab.CreateButton, tab, { Name = "Unload", Callback = api.stop })
 	safe(rayfield.Notify, rayfield, {
 		Title = "RoChess",
-		Content = "Loaded - hints are automatic, join a match",
+		Content = "Loaded - unified pipeline ready",
 		Duration = 4,
 	})
 end
