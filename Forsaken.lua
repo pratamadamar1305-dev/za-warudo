@@ -14,6 +14,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera = Workspace.CurrentCamera
+local origFov = Camera and Camera.FieldOfView or 70
 
 -- Config (read live by the loops).
 local Config = {
@@ -475,7 +476,7 @@ local function applyStamina()
 		sprintModule.timeUntilStaminaRecovers = 0
 		sprintModule.StaminaCap = nil
 		sprintModule.isSpeedLocked = false
-		if sprintModule.MaxStamina then sprintModule.Stamina = sprintModule.MaxStamina end
+		sprintModule.Stamina = sprintModule.MaxStamina or 100
 		if char then pcall(function() char:SetAttribute("StaminaPenaltyActive", nil) end) end
 		if sprintModule.StaminaChanged then pcall(function() sprintModule.StaminaChanged:Fire() end) end
 	end)
@@ -729,6 +730,9 @@ end)
 local lastAuraFire = 0
 connections.killaura = RunService.Heartbeat:Connect(function()
 	if not Config.KillAura then return end
+	-- Only attack when WE are the killer, otherwise this would hit our own
+	-- survivor teammates.
+	if not isKiller(LocalPlayer, LocalPlayer.Character) then return end
 	local hrp = getHRP()
 	if not hrp then return end
 	if tick() - lastAuraFire <= 0.4 then return end
@@ -1047,7 +1051,7 @@ getgenv().ForsakenDHub = {
 			releaseStamina()
 			releaseSpeed()
 			restoreNoclip()
-			Camera.FieldOfView = 70
+			Camera.FieldOfView = origFov
 		end)
 		getgenv().ForsakenDHub = nil
 	end,
