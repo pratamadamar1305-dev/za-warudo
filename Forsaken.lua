@@ -15,6 +15,37 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer
 local Camera = Workspace.CurrentCamera
 local origFov = Camera and Camera.FieldOfView or 70
+-- The Camera instance is replaced on every respawn, so never cache it blindly.
+local function getCamera()
+	local cam = Workspace.CurrentCamera
+	if cam then Camera = cam end
+	return Camera
+end
+
+-- Newer Forsaken builds send RemoteEvent arguments as buffers (Roblox "buffer"
+-- library). Older builds take plain strings. Build BOTH forms once so every
+-- ability call can fire the proven payload and fall back to the other if the
+-- game silently ignores it.
+local HAS_BUFFER = type(buffer) == "table" and type(buffer.fromstring) == "function"
+local function encodeAbilityName(name)
+	-- Wire form captured from a working script: {3, 5, 0, 0, 0, <ascii bytes>}
+	-- i.e. buffer "\3\5\0\0\0" .. name  (tag 3, length 5, u32 length, bytes).
+	if not HAS_BUFFER then return nil end
+	local ok, b = pcall(buffer.fromstring, "\3\5\0\0\0" .. name)
+	if ok then return b end
+	return nil
+end
+local ABILITY_PAYLOADS = {}
+local function abilityPayload(name)
+	local p = ABILITY_PAYLOADS[name]
+	if not p then
+		p = { plain = { "UseActorAbility", name } }
+		local enc = encodeAbilityName(name)
+		if enc then p.buffered = { "UseActorAbility", { enc } } end
+		ABILITY_PAYLOADS[name] = p
+	end
+	return p
+end
 
 -- Config (read live by the loops).
 local Config = {
@@ -48,7 +79,13 @@ local Config = {
 	HitboxExpander = false,
 	HitboxSize = 6,
 	AutoBlock = false,
-	AutoBlockRange = 14,
+	AutoBlockRange = 18,   -- reference detection range for working auto-block scripts
+	AutoBlockPing = 0.05,  -- extra lead time before the hit lands (0 - 0.4s)
+	AutoBlockFacing = false, -- optional: only block when the killer faces you (OFF by default —
+	                       -- in Forsaken a swing lands even if you are behind the killer)
+	AutoBlockPredictive = true, -- timing fallback when the swing animation is unknown
+	AutoBlockMode = "Hybrid", -- "Hybrid" | "Button" | "Remote" | "KeyPress"
+	AutoBlockPunch = false, -- guest 1337 parry: punch right after a successful block
 	AntiKnockback = false,
 	KillAura = false,
 	KillAuraRange = 20,
@@ -117,8 +154,10 @@ end
 -- rebuilt on each 15s cache flush (espUpdate) and at startup.
 local remoteCache = {}
 local remoteIndex = {}
+local remoteIndexBuiltAt = 0
 local function rebuildRemoteIndex()
 	remoteIndex = {}
+	remoteIndexBuiltAt = tick()
 	pcall(function()
 		for _, v in ipairs(ReplicatedStorage:GetDescendants()) do
 			if v:IsA("RemoteEvent") then
@@ -129,6 +168,9 @@ local function rebuildRemoteIndex()
 end
 local function getRemote(sub)
 	if remoteCache[sub] ~= nil then return remoteCache[sub] end
+	-- Don't get stuck with a stale "not found" answer: if the index is empty or
+	-- older than 10s, rebuild before concluding the remote doesn't exist.
+	if #remoteIndex == 0 or tick() - remoteIndexBuiltAt > 10 then rebuildRemoteIndex() end
 	local subL = sub:lower()
 	local found
 	for _, entry in ipairs(remoteIndex) do
@@ -137,7 +179,7 @@ local function getRemote(sub)
 			break
 		end
 	end
-	remoteCache[sub] = found
+	if found then remoteCache[sub] = found end -- only cache positive hits
 	return found
 end
 -- Like getRemote, but prints the resolved remote once for diagnostics.
@@ -414,6 +456,7 @@ end
 local function getNearestKiller()
 	local hrp = getHRP()
 	if not hrp then return nil, math.huge end
+	-- kept for the API + diagnostics; Auto Block does its own per-killer scan
 	local best, bd = nil, math.huge
 	for p, char in pairs(playerChars) do
 		if isKiller(p, char) then
@@ -427,6 +470,274 @@ local function getNearestKiller()
 	end
 	return best, bd
 end
+
+-- ============================================================
+-- Forsaken ability engine (Block / Punch / Slash ...)
+-- ============================================================
+-- HOW FORSAKEN ACTUALLY WORKS (verified against several working public
+-- scripts, not guessed):
+--
+--  * There is NO dedicated "Block" remote. Every survivor/killer ability goes
+--    through ONE central RemoteEvent and is named by its arguments:
+--        ReplicatedStorage.Modules.Network.RemoteEvent:FireServer("UseActorAbility", "Block")
+--    Older builds take the plain string; current builds take a buffer:
+--        :FireServer("UseActorAbility", { buffer.fromstring("\3\5\0\0\0Block") })
+--    (identical for "Punch", "Slash", "Charge", "Clone", "Dagger", "CoinFlip").
+--
+--  * Because that remote gets patched from time to time, the most durable way
+--    to use an ability is the game's OWN ability button:
+--        LocalPlayer.PlayerGui.MainUI.AbilityContainer[abilityName]
+--    (it carries a "CooldownTime" TextLabel; empty text = ability ready).
+--    Working "no remote" scripts simply fire that button's MouseButton1Click
+--    handlers. We do the same, and only fall back to the remote.
+--
+-- The previous code did `findRemoteLog("Block"):FireServer()` — a remote that
+-- does not exist, fired with no arguments. That is why Auto Block never worked.
+local abilityRemote
+local abilityRemoteWarned = false
+local abilityPayloadMode = {} -- ability -> "buffer" | "plain" | nil (unknown)
+
+-- Resolve the central remote by its real path first, then by its real name,
+-- then (last resort) by the "network" substring inside the index.
+local function getAbilityRemote()
+	if abilityRemote and abilityRemote.Parent then return abilityRemote end
+	local found
+	pcall(function()
+		local mods = ReplicatedStorage:FindFirstChild("Modules")
+		local net = mods and mods:FindFirstChild("Network")
+		found = net and (net:FindFirstChild("RemoteEvent")
+			or (net:FindFirstChild("Network") and net.Network:FindFirstChild("RemoteEvent")))
+	end)
+	if not found then
+		pcall(function() found = ReplicatedStorage:WaitForChild("Modules", 3):WaitForChild("Network", 3):WaitForChild("RemoteEvent", 3) end)
+	end
+	if not found then
+		-- Fallback: exact name match, then a network-ish RemoteEvent. NEVER a
+		-- remote merely *named* after the ability (there is no such remote).
+		pcall(function()
+			for _, entry in ipairs(remoteIndex) do
+				if entry.name == "remoteevent" then found = entry.remote; break end
+			end
+			if not found then
+				for _, entry in ipairs(remoteIndex) do
+					if entry.name:find("network", 1, true) then found = entry.remote; break end
+				end
+			end
+		end)
+	end
+	if found then
+		abilityRemote = found
+		print("[D Hub] Ability remote -> " .. found:GetFullName())
+	elseif not abilityRemoteWarned then
+		abilityRemoteWarned = true
+		warn("[D Hub] Forsaken ability remote (ReplicatedStorage.Modules.Network.RemoteEvent) not found — Auto Block / Kill Aura will use the on-screen ability buttons only.")
+	end
+	return found
+end
+
+local function fireAbilityRemote(name)
+	local remote = getAbilityRemote()
+	if not remote then return false end
+	local payload = abilityPayload(name)
+	local order
+	local mode = abilityPayloadMode[name]
+	if mode == "plain" then
+		order = { payload.plain, payload.buffered }
+	elseif mode == "buffer" then
+		order = { payload.buffered, payload.plain }
+	else
+		-- Unknown: current builds use the buffer form, so try it first.
+		order = { payload.buffered, payload.plain }
+	end
+	local fired = false
+	for i, args in ipairs(order) do
+		if args then
+			local ok = pcall(function() remote:FireServer(unpack(args)) end)
+			if ok then
+				abilityPayloadMode[name] = (i == 1 and order[1] == payload.plain) and "plain" or "buffer"
+				fired = true
+				break
+			end
+		end
+	end
+	return fired
+end
+
+-- The game's own ability button (MainUI.AbilityContainer).
+local function getAbilityButton(name)
+	local found
+	pcall(function()
+		local pg = LocalPlayer:FindFirstChild("PlayerGui")
+		local main = pg and pg:FindFirstChild("MainUI")
+		local container = main and main:FindFirstChild("AbilityContainer")
+		if not container then return end
+		local exact = container:FindFirstChild(name)
+		if exact then found = exact; return end
+		local lower = name:lower()
+		for _, child in ipairs(container:GetChildren()) do
+			if child.Name:lower() == lower then found = child; return end
+		end
+		for _, child in ipairs(container:GetChildren()) do
+			if child.Name:lower():find(lower, 1, true) and child:IsA("GuiButton") then found = child; return end
+		end
+	end)
+	return found
+end
+
+-- true = ready, false = still on cooldown, nil = unknown (no button/label yet).
+local function isAbilityReady(name)
+	local btn = getAbilityButton(name)
+	if not btn then return nil end
+	local cd = btn:FindFirstChild("CooldownTime") or btn:FindFirstChild("Cooldown")
+	if cd and (cd:IsA("TextLabel") or cd:IsA("TextButton")) then
+		return cd.Text == "" or cd.Text == "0"
+	end
+	return nil
+end
+
+-- Fire the game's real button handlers (works even when the remote is patched).
+local function activateAbilityButton(name)
+	local btn = getAbilityButton(name)
+	if not btn then return false end
+	local used = false
+	pcall(function() if btn:IsA("GuiButton") then btn:Activate(); used = true end end)
+	pcall(function()
+		if type(getconnections) == "function" and btn:IsA("GuiButton") then
+			for _, conn in ipairs(getconnections(btn.MouseButton1Click)) do
+				pcall(function()
+					local fn = conn.Function or conn.func
+					if type(fn) == "function" then fn() used = true end
+				end)
+			end
+		end
+	end)
+	return used
+end
+
+-- Use an ability: real button first, correct remote second.
+local function useAbility(name, skipCooldownCheck)
+	if not skipCooldownCheck and isAbilityReady(name) == false then return false end
+	if activateAbilityButton(name) then return true end
+	return fireAbilityRemote(name)
+end
+
+-- Optional keyboard/mouse press of the button's bound key (last resort).
+local function pressAbilityKey(name)
+	local key
+	pcall(function()
+		local btn = getAbilityButton(name)
+		if not btn then return end
+		local kb = btn:FindFirstChild("Keybind") or btn:FindFirstChild("KeybindLabel") or btn:FindFirstChildWhichIsA("TextLabel")
+		if not kb then return end
+		local t = tostring(kb.Text or ""):gsub("%s", ""):upper()
+		if #t == 1 then key = Enum.KeyCode[t] elseif #t > 1 then key = Enum.KeyCode[t] end
+	end)
+	if not key then return false end
+	local vim
+	pcall(function() vim = game:GetService("VirtualInputManager") end)
+	if not vim then return false end
+	return (pcall(function()
+		vim:SendKeyEvent(true, key, false, game)
+		task.wait()
+		vim:SendKeyEvent(false, key, false, game)
+	end))
+end
+
+-- ---------- Auto Block detection data ----------
+-- Killer attack animation ids (matched against playing tracks). Taken from
+-- working public auto-block scripts; extra ids are harmless, and unknown
+-- killers are still handled by the timing fallback below.
+local BLOCK_TRIGGER_ANIMS = {}
+for _, id in ipairs({
+	"126830014841198", "126355327951215", "121086746534252", "18885909645",
+	"98456918873918", "105458270463374", "83829782357897", "125403313786645",
+	"118298475669935", "82113744478546", "70371667919898", "99135633258223",
+	"97167027849946", "109230267448394", "139835501033932", "126896426760253",
+	"109667959938617", "126681776859538", "129976080405072", "121293883585738",
+	"81639435858902", "137314737492715", "92173139187970", "122709416391", "879895330952",
+}) do BLOCK_TRIGGER_ANIMS[id] = true end
+
+-- Sound ids that play when a killer swings (second, faster signal).
+local BLOCK_TRIGGER_SOUNDS = {}
+for _, id in ipairs({
+	"12222216", "12222225", "12222242", "12222208", "12222206", "12222210",
+	"92676610906289", "92866540561314", "10497141588", "112633629047206",
+	"114081022257689", "104990383775188", "104909384633910", "128470376981951",
+	"11734595985", "116907715189722", "131742150054486", "109800005667855",
+	"11862849523", "12453699332", "112382989203247", "12304429723", "12304429299",
+	"11435720846", "11435719312", "11524415300", "11636598716", "11502684723",
+	"11502686703", "11502685673", "11502680454", "11502684992", "11502686554",
+	"11502683478", "11474232289", "11474230018", "11474229520", "11352293525",
+	"11352292075", "11352290907", "11352289513", "110368524385411", "117220441464152",
+	"12297884333", "12297883579", "12297882735", "12297882033", "11296350970",
+	"11296350432", "11296349957", "11296349526", "11296349018", "11963158857",
+	"11963158294", "11963157685", "11963156983", "11963156523", "75932955331684",
+	"131406927389838", "76744876632501", "133539486064826", "76697050500726",
+}) do BLOCK_TRIGGER_SOUNDS[id] = true end
+
+-- Small delay between spotting a swing and blocking (per-killer values from a
+-- working hub; anything unlisted uses 0.18s, which is inside every swing).
+local BLOCK_ANIM_DELAYS = {
+	["slasher"] = 0.2, ["c00lkidd"] = 0.1, ["coolkidd"] = 0.1, ["johndoe"] = 0.4,
+	["sixer"] = 0.3, ["noli"] = 0.35, ["1x1x1x1"] = 0.4, ["nosferatu"] = 0.3,
+	["azure"] = 0.22, ["shedletsky"] = 0.5, ["jason"] = 0.2,
+}
+
+local function animIdOf(track)
+	local id
+	pcall(function() id = tostring(track.Animation and track.Animation.AnimationId or ""):match("%d+") end)
+	return id
+end
+
+local function killerIsSwinging(char)
+	local swingId
+	pcall(function()
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local animator = hum and (hum:FindFirstChildOfClass("Animator") or hum:FindFirstChild("Animator"))
+		if not animator then return end
+		for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+			local id = animIdOf(track)
+			if id and BLOCK_TRIGGER_ANIMS[id] then swingId = id; return end
+		end
+	end)
+	return swingId
+end
+
+local function nearbyKillerSwingSound(root, range)
+	local hrp = getHRP()
+	if not hrp then return false end
+	local hit = false
+	pcall(function()
+		local container = root or Workspace
+		for _, obj in ipairs(container:GetDescendants()) do
+			if obj:IsA("Sound") and obj.IsPlaying then
+				local id = tostring(obj.SoundId):match("%d+")
+				if id and BLOCK_TRIGGER_SOUNDS[id] then
+					local pos
+					local parent = obj.Parent
+					if parent and parent:IsA("BasePart") then pos = parent.Position
+					elseif parent and parent:IsA("Model") then pos = parent:GetPivot().Position end
+					if not pos or (pos - hrp.Position).Magnitude <= range then hit = true; return end
+				end
+			end
+		end
+	end)
+	return hit
+end
+
+-- Killer is pointing at us (dot product on the look vector).
+local function killerIsFacingMe(killerRoot)
+	local myRoot = getHRP()
+	if not (myRoot and killerRoot) then return true end
+	local ok, facing = pcall(function()
+		local toMe = (myRoot.Position - killerRoot.Position)
+		if toMe.Magnitude < 0.01 then return true end
+		return killerRoot.CFrame.LookVector:Dot(toMe.Unit) > -0.1
+	end)
+	return (not ok) or facing
+end
+
+
 
 -- ============================================================
 -- Movement / stamina / hitbox
@@ -498,7 +809,15 @@ local function tryStamina()
 	end
 end
 local function releaseStamina()
-	pcall(function() if sprintModule then sprintModule.StaminaLossDisabled = false end end)
+	pcall(function()
+		if sprintModule then
+			sprintModule.StaminaLossDisabled = false
+			sprintModule.StaminaCap = nil
+			sprintModule.timeUntilStaminaRecovers = nil
+		end
+		local char = LocalPlayer.Character
+		if char then pcall(function() char:SetAttribute("StaminaPenaltyActive", nil) end) end
+	end)
 end
 local function releaseSpeed()
 	pcall(function()
@@ -608,8 +927,8 @@ end)
 
 local noclipOrig = {}
 local function restoreNoclip()
-	for part in pairs(noclipOrig) do
-		pcall(function() part.CanCollide = true end)
+	for part, orig in pairs(noclipOrig) do
+		pcall(function() part.CanCollide = orig end)
 	end
 	noclipOrig = {}
 end
@@ -631,6 +950,27 @@ connections.stamina = RunService.Heartbeat:Connect(function()
 	applyStamina()
 end)
 
+-- Re-apply the client-side tweaks after every respawn: the character (and with
+-- it the Humanoid, the block stance, the collision state) is rebuilt from
+-- scratch, so anything pinned on the old one is gone.
+connections.localRespawn = LocalPlayer.CharacterAdded:Connect(function(char)
+	char:WaitForChild("Humanoid", 5)
+	task.wait(0.6)
+	local cam = getCamera()
+	if cam and Config.Fov ~= 70 then pcall(function() cam.FieldOfView = Config.Fov end) end
+	if Config.InfiniteStamina then
+		sprintModule = nil -- module reference can go stale across rounds
+		loadSprintModule()
+		applyStamina()
+	end
+	if Config.SpeedEnabled then
+		pcall(function()
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hum then hum.WalkSpeed = Config.WalkSpeed end
+		end)
+	end
+end)
+
 connections.tpwalk = RunService.Heartbeat:Connect(function()
 	if not Config.TpWalk then return end
 	local hrp = getHRP()
@@ -639,8 +979,9 @@ connections.tpwalk = RunService.Heartbeat:Connect(function()
 		local target = gen:GetPivot().Position
 		local dir = Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z)
 		local dist = dir.Magnitude
-		if dist > 4 then
-			hrp.CFrame = hrp.CFrame + (dir.Unit * math.min(Config.TpWalkSpeed * 0.1, dist))
+		if dist > 5 and dist < 400 then
+			local step = math.min(Config.TpWalkSpeed * 0.1, dist - 4)
+			if step > 0 then hrp.CFrame = hrp.CFrame + (dir.Unit * step) end
 		end
 	end
 end)
@@ -656,12 +997,29 @@ isGeneratorDone = function(gen)
 	end)
 	return ok and done == true
 end
+local repairRemote
+local repairRemoteLogged = false
 local function getRepairRemote()
-	-- Specific names only: a bare "Generator" substring could match an
-	-- unrelated remote and firing it with a generator would be wrong/no-op.
-	return findRemoteLog("RepairGenerator") or findRemoteLog("RepairGen")
-		or findRemoteLog("CompleteGenerator") or findRemoteLog("SolveGenerator")
-		or findRemoteLog("Repair")
+	if repairRemote and repairRemote.Parent then return repairRemote end
+	-- Real path in Forsaken: ReplicatedStorage.Systems.Interaction.Repair
+	pcall(function()
+		local systems = ReplicatedStorage:FindFirstChild("Systems")
+		local interaction = systems and systems:FindFirstChild("Interaction")
+		repairRemote = interaction and (interaction:FindFirstChild("Repair")
+			or interaction:FindFirstChild("RepairGenerator")
+			or interaction:FindFirstChildWhichIsA("RemoteEvent"))
+	end)
+	if not repairRemote then
+		-- Fallbacks, most specific name first.
+		repairRemote = findRemoteLog("RepairGenerator") or findRemoteLog("RepairGen")
+			or findRemoteLog("CompleteGenerator") or findRemoteLog("SolveGenerator")
+			or findRemoteLog("Repair")
+	end
+	if repairRemote and not repairRemoteLogged then
+		repairRemoteLogged = true
+		print("[D Hub] Repair remote -> " .. repairRemote:GetFullName())
+	end
+	return repairRemote
 end
 -- Auto Solve: fire the repair remote while you stand next to a generator. No teleport.
 connections.autosolve = RunService.Heartbeat:Connect(function()
@@ -687,7 +1045,12 @@ connections.autosolve = RunService.Heartbeat:Connect(function()
 		end
 		return
 	end
+	-- Both call shapes exist in the wild: Repair:FireServer(generator) and
+	-- Repair:FireServer() with the generator already "in use". Try the first,
+	-- then the second if it errors.
 	local ok = pcall(function() remote:FireServer(target) end)
+	if not ok then ok = pcall(function() remote:FireServer(target.Name) end) end
+	if not ok then ok = pcall(function() remote:FireServer() end) end
 	if not ok then
 		solveFailures = solveFailures + 1
 		if solveFailures >= 8 then
@@ -722,16 +1085,170 @@ connections.autopickup = RunService.Heartbeat:Connect(function()
 	end
 end)
 
+-- ============================================================
+-- Auto Block (Guest 1337)
+-- ============================================================
+-- Guest 1337's "Block" is a normal ability. It is activated either by firing the
+-- game's own ability button (most durable — works even when remotes are
+-- patched) or by the central remote:
+--     ReplicatedStorage.Modules.Network.RemoteEvent:FireServer("UseActorAbility", "Block")
+-- (buffer-wrapped on current builds). The old code fired a non-existent remote
+-- named "Block" with no arguments, which is exactly why nothing ever blocked.
+--
+-- Detection: a killer within range is "swinging" when it plays one of the known
+-- attack animations or plays one of the known swing sounds. If neither is
+-- recognised (new/renamed animation ids) we fall back to a timing model: a
+-- killer that is facing you and inside melee range hits every ~0.95s, so we
+-- block on that cadence instead of never blocking at all.
 local lastBlockFire = 0
+local blockStats = { fired = 0, lastReason = "-", lastKiller = "-" }
+local lastPunchFire = 0
+local killerPresence = {} -- player -> { t = time entered range, lastAuto = time }
+local pendingBlockAt = 0   -- a delayed block has been scheduled for this time
+local lastSwingSeen = {}  -- player -> { id = anim/sound id, at = tick() }
+
+local function localBlockingAnimPlaying()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return false end
+	local found = false
+	pcall(function()
+		for _, track in ipairs(hum:GetPlayingAnimationTracks()) do
+			local id = animIdOf(track)
+			-- 72722244508749 / 96959123077498 are Guest 1337's block-stance anims.
+			if id == "72722244508749" or id == "96959123077498" then found = true; return end
+		end
+	end)
+	return found
+end
+
+-- Fire the block once, through every mechanism we have, in the configured mode.
+local function doAutoBlock(killerName, reason)
+	local now = tick()
+	if now - lastBlockFire < 0.55 then return end
+	if isAbilityReady("Block") == false then return end -- genuinely on cooldown
+	-- Already in the block stance? Firing again cancels/extends it badly in
+	-- Forsaken — the block just gets eaten. Wait for the stance to finish.
+	if localBlockingAnimPlaying() then return end
+	lastBlockFire = now
+	blockStats.fired = blockStats.fired + 1
+	blockStats.lastReason = reason
+	blockStats.lastKiller = killerName or "-"
+
+	local mode = Config.AutoBlockMode
+	local ok = false
+	if mode ~= "Remote" and mode ~= "KeyPress" then
+		ok = activateAbilityButton("Block")
+	end
+	if not ok and mode ~= "Button" and mode ~= "KeyPress" then
+		ok = fireAbilityRemote("Block")
+	end
+	if not ok and mode == "KeyPress" then
+		ok = pressAbilityKey("Block") or ok
+	end
+	if not ok then
+		-- Nothing worked: don't burn the cooldown window, and say why once in a while.
+		if blockStats.fired <= 3 then
+			notify("Auto Block", "Couldn't trigger Block — are you playing Guest 1337?", 5)
+		end
+	end
+
+	-- Optional parry: Guest 1337 can punch immediately after a block lands.
+	if Config.AutoBlockPunch and now - lastPunchFire > 1.2 then
+		lastPunchFire = now
+		task.delay(0.12, function()
+			pcall(function() useAbility("Punch", true) end)
+		end)
+	end
+end
+
+local function blockDelayFor(killerChar)
+	local base = BLOCK_ANIM_DELAYS[(tostring(killerChar and killerChar.Name or "")):lower()] or 0.18
+	local extra = tonumber(Config.AutoBlockPing) or 0.05
+	return math.max(0, base - extra)
+end
+
 connections.autoblock = RunService.Heartbeat:Connect(function()
 	if not Config.AutoBlock then return end
-	local killer, dist = getNearestKiller()
-	if killer and dist <= Config.AutoBlockRange and tick() - lastBlockFire > 0.4 then
-		lastBlockFire = tick()
-		pcall(function()
-			local block = findRemoteLog("Block")
-			if block then block:FireServer() end
-		end)
+	-- Block is Guest 1337's ability. Don't try to fire it as another character.
+	local myChar = LocalPlayer.Character
+	if myChar and myChar.Name and SURVIVOR_NAMES[myChar.Name] and myChar.Name ~= "Guest 1337" then
+		return
+	end
+	if isAbilityReady("Block") == nil and not getAbilityButton("Block") and not getAbilityRemote() then
+		return -- no way to activate it at all (e.g. lobby)
+	end
+	local myRoot = getHRP()
+	if not myRoot then return end
+	local range = Config.AutoBlockRange or 18
+
+	local seen = {}
+	for p, char in pairs(playerChars) do
+		if isKiller(p, char) and char then
+			local hrp = char:FindFirstChild("HumanoidRootPart")
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hrp and hum and hum.Health > 0 then
+				local dist = (hrp.Position - myRoot.Position).Magnitude
+				if dist <= range then
+					seen[p] = true
+					-- facing is only used to *reduce* false triggers when the user opts in;
+					-- by default any swing inside range is blocked, from any direction.
+					local facingOk = (not Config.AutoBlockFacing) or killerIsFacingMe(hrp)
+					-- 1) definite swing: known attack animation
+					local swingId = killerIsSwinging(char)
+					-- 2) definite swing: known swing sound near us
+					local swingSound = false
+					if not swingId then
+						swingSound = nearbyKillerSwingSound(char, range + 6)
+						if not swingSound and tick() - lastBlockFire > 0.5 then
+							swingSound = nearbyKillerSwingSound(Workspace, range + 4)
+						end
+					end
+					if (swingId or swingSound) and facingOk then
+						local now = tick()
+						local tag = swingId or "sound"
+						local prev = lastSwingSeen[p]
+						-- A single swing stays "playing" for ~0.4s (the whole anim) and the
+						-- sound plays for ~1s, so only schedule ONE block per swing.
+						local sameSwing = prev and prev.id == tag and (now - prev.at) < 0.5
+						if not sameSwing and now - lastBlockFire > 0.3 and now >= pendingBlockAt then
+							lastSwingSeen[p] = { id = tag, at = now }
+							local reason = swingId and ("attack anim " .. tostring(swingId)) or "swing sound"
+							local delay = blockDelayFor(char)
+							if delay <= 0.01 then
+								doAutoBlock(p.Name, reason)
+							else
+								pendingBlockAt = now + delay
+								task.delay(delay, function()
+									pendingBlockAt = 0
+									if Config.AutoBlock then doAutoBlock(p.Name, reason) end
+								end)
+							end
+						end
+					elseif Config.AutoBlockPredictive and facingOk and dist <= 11 then
+						-- 3) fallback: killer glued to us and facing us => melee cadence
+						local st = killerPresence[p]
+						local now = tick()
+						if not st then
+							st = { t = now, lastAuto = now - 0.6 }
+							killerPresence[p] = st
+						end
+						if now - st.t > 0.25 and now - st.lastAuto > 0.95 then
+							st.lastAuto = now
+							doAutoBlock(p.Name, "predictive (in melee range, facing)")
+						end
+					else
+						killerPresence[p] = nil
+					end
+				end
+			end
+		end
+	end
+	for p in pairs(killerPresence) do
+		if not seen[p] then killerPresence[p] = nil end
+	end
+	for p, st in pairs(lastSwingSeen) do
+		if tick() - st.at > 2 then lastSwingSeen[p] = nil end
 	end
 end)
 
@@ -752,6 +1269,7 @@ connections.hitbox = RunService.Heartbeat:Connect(function()
 end)
 
 local lastAuraFire = 0
+local lastAuraButtonTry = 0
 connections.killaura = RunService.Heartbeat:Connect(function()
 	if not Config.KillAura then return end
 	-- Only attack when WE are the killer, otherwise this would hit our own
@@ -766,14 +1284,52 @@ connections.killaura = RunService.Heartbeat:Connect(function()
 			local hum = char:FindFirstChildOfClass("Humanoid")
 			if h and hum and hum.Health > 0 and (h.Position - hrp.Position).Magnitude <= Config.KillAuraRange then
 				lastAuraFire = tick()
-				pcall(function()
-					local atk = findRemoteLog("Attack") or findRemoteLog("Slash") or findRemoteLog("M1")
-					if atk then atk:FireServer(p) end
-				end)
+				-- Forsaken's killer M1 is the "Slash" ability: the game's own attack
+				-- button first, then the central remote
+				-- (RemoteEvent:FireServer("UseActorAbility", "Slash")).
+				local done = false
+				if isAbilityReady("Slash") ~= false then
+					done = activateAbilityButton("Slash")
+				end
+				if not done then done = fireAbilityRemote("Slash") end
+				if not done and tick() - lastAuraButtonTry > 2 then
+					lastAuraButtonTry = tick()
+					done = pressAbilityKey("Slash")
+				end
+				if not done then
+					-- Unknown build: last-ditch legacy guesses.
+					pcall(function()
+						local atk = findRemoteLog("Attack") or findRemoteLog("M1")
+						if atk then atk:FireServer() end
+					end)
+				end
 				break
 			end
 		end
 	end
+end)
+
+local blockStatusParagraph -- created by the UI further down
+local lastBlockStatusUpdate = 0
+connections.blockstatus = RunService.Heartbeat:Connect(function()
+	if tick() - lastBlockStatusUpdate < 1 then return end
+	lastBlockStatusUpdate = tick()
+	local para = blockStatusParagraph
+	if not para or type(para.Set) ~= "function" then return end
+	pcall(function()
+		local btn = getAbilityButton("Block")
+		local ready = isAbilityReady("Block")
+		local line = (Config.AutoBlock and "ON" or "OFF")
+			.. " | blocks fired: " .. tostring(blockStats.fired)
+			.. " | last: " .. tostring(blockStats.lastReason)
+			.. " (" .. tostring(blockStats.lastKiller) .. ")"
+			.. " | Block button: " .. (btn and "yes" or "no")
+			.. " | remote: " .. (abilityRemote and "yes" or "no")
+			.. " | ready: " .. tostring(ready)
+			.. " | method: " .. tostring(Config.AutoBlockMode)
+			.. " | payload: " .. tostring(abilityPayloadMode.Block or "untried")
+		para:Set({ Title = "Auto Block status", Content = line })
+	end)
 end)
 
 connections.uiassist = RunService.Heartbeat:Connect(function()
@@ -800,8 +1356,8 @@ else
 	-- getgenv().ForsakenDHub.Config) and unload still works.
 	warn("[D Hub] Rayfield failed to load (" .. tostring(_rf) .. ") - UI disabled, core loops + API still active. Check internet/executor HttpGet access.")
 	local _stubTab = {}
-	for _, _m in ipairs({ "CreateSection", "CreateToggle", "CreateSlider", "CreateButton", "CreateColorPicker", "CreateParagraph" }) do
-		_stubTab[_m] = function() end
+	for _, _m in ipairs({ "CreateSection", "CreateToggle", "CreateSlider", "CreateButton", "CreateColorPicker", "CreateParagraph", "CreateDropdown" }) do
+		_stubTab[_m] = function() return { Set = function() end, Refresh = function() end } end
 	end
 	local _stubWindow = { CreateTab = function() return _stubTab end }
 	Rayfield = {
@@ -987,13 +1543,71 @@ add(MovementTab, "CreateToggle", {
 -- Defense.
 add(DefenseTab, "CreateSection", { Name = "Combat" })
 add(DefenseTab, "CreateToggle", {
-	Name = "Auto Block", CurrentValue = false, Flag = "AutoBlock",
-	Callback = function(v) Config.AutoBlock = v end,
+	Name = "Auto Block (Guest 1337)", CurrentValue = false, Flag = "AutoBlock",
+	Callback = function(v)
+		Config.AutoBlock = v
+		if v then
+			blockStats.fired = 0
+			lastBlockFire = 0
+			abilityRemote = nil
+			abilityPayloadMode = {}
+			local hasBtn = getAbilityButton("Block") ~= nil
+			local hasRemote = getAbilityRemote() ~= nil
+			notify("Auto Block", "On — button: " .. (hasBtn and "found" or "not found")
+				.. ", remote: " .. (hasRemote and "found" or "not found")
+				.. ". Play Guest 1337. Watch the console for [D Hub] lines.", 6)
+		end
+	end,
 })
 add(DefenseTab, "CreateSlider", {
 	Name = "Auto Block Range", Range = {5, 30}, Increment = 1, Suffix = " studs",
 	CurrentValue = Config.AutoBlockRange, Flag = "AutoBlockRange",
 	Callback = function(v) Config.AutoBlockRange = v end,
+})
+add(DefenseTab, "CreateDropdown", {
+	Name = "Block Method", Options = { "Hybrid", "Button", "Remote", "KeyPress" },
+	CurrentOption = Config.AutoBlockMode, Flag = "AutoBlockMode",
+	Callback = function(v)
+		Config.AutoBlockMode = type(v) == "table" and v[1] or v
+		abilityRemote = nil
+		abilityPayloadMode = {}
+		notify("Auto Block", "Method: " .. tostring(Config.AutoBlockMode), 3)
+	end,
+})
+add(DefenseTab, "CreateSlider", {
+	Name = "Block Lead Time", Range = {0, 0.4}, Increment = 0.01, Suffix = "s",
+	CurrentValue = Config.AutoBlockPing, Flag = "AutoBlockPing",
+	Callback = function(v) Config.AutoBlockPing = v end,
+})
+add(DefenseTab, "CreateToggle", {
+	Name = "Only Block When Killer Faces You", CurrentValue = false, Flag = "AutoBlockFacing",
+	Callback = function(v) Config.AutoBlockFacing = v end,
+})
+add(DefenseTab, "CreateToggle", {
+	Name = "Predictive Block (unknown swings)", CurrentValue = true, Flag = "AutoBlockPredictive",
+	Callback = function(v) Config.AutoBlockPredictive = v end,
+})
+add(DefenseTab, "CreateToggle", {
+	Name = "Auto Parry (punch after block)", CurrentValue = false, Flag = "AutoBlockPunch",
+	Callback = function(v) Config.AutoBlockPunch = v end,
+})
+blockStatusParagraph = add(DefenseTab, "CreateParagraph", {
+	Title = "Auto Block status",
+	Content = "Off. Turn it on while playing Guest 1337.",
+})
+add(DefenseTab, "CreateButton", {
+	Name = "Test Block Now",
+	Callback = function()
+		if not getAbilityButton("Block") and not getAbilityRemote() then
+			notify("Auto Block", "No Block button and no ability remote found (join a round as Guest 1337).", 5)
+			return
+		end
+		local ready = isAbilityReady("Block")
+		local ok = useAbility("Block", true)
+		notify("Auto Block", ok and ("Block fired (ability ready: " .. tostring(ready) .. ")")
+			or "Block call failed — see console", 5)
+		print("[D Hub] test block ->", ok, "ready:", ready, "remote:", abilityPayloadMode.Block, "btn:", getAbilityButton("Block"))
+	end,
 })
 add(DefenseTab, "CreateToggle", {
 	Name = "Anti Knockback", CurrentValue = false, Flag = "AntiKnockback",
@@ -1028,7 +1642,7 @@ add(MiscTab, "CreateSlider", {
 	CurrentValue = Config.Fov, Flag = "Fov",
 	Callback = function(v)
 		Config.Fov = v
-		pcall(function() Camera.FieldOfView = v end)
+		pcall(function() local cam = getCamera(); if cam then cam.FieldOfView = v end end)
 	end,
 })
 add(MiscTab, "CreateToggle", {
@@ -1079,6 +1693,34 @@ loadSprintModule()
 
 getgenv().ForsakenDHub = {
 	Config = Config,
+	-- Print how Auto Block is wired in this server. Run in the executor console:
+	--   getgenv().ForsakenDHub.diag()
+	diag = function()
+		local btn = getAbilityButton("Block")
+		local remote = getAbilityRemote()
+		local lines = {
+			"--- D Hub diagnostics ---",
+			"character: " .. tostring(LocalPlayer.Character and LocalPlayer.Character.Name),
+			"Block button: " .. (btn and btn:GetFullName() or "NOT FOUND"),
+			"Block ready: " .. tostring(isAbilityReady("Block")),
+			"ability remote: " .. (remote and remote:GetFullName() or "NOT FOUND"),
+			"payload mode: " .. tostring(abilityPayloadMode.Block or "untried"),
+			"buffer lib available: " .. tostring(HAS_BUFFER),
+			"repair remote: " .. tostring((getRepairRemote() and getRepairRemote():GetFullName()) or "NOT FOUND"),
+			"sprint module: " .. (sprintModule and "loaded" or "not loaded"),
+			"Auto Block fired: " .. tostring(blockStats.fired) .. " (last: " .. tostring(blockStats.lastReason) .. ")",
+		}
+		local killer, dist = getNearestKiller()
+		table.insert(lines, "nearest killer: " .. (killer and (killer.Name .. " @ " .. math.floor(dist) .. " studs") or "none"))
+		for _, l in ipairs(lines) do print("[D Hub] " .. l) end
+		return lines
+	end,
+	-- Fire one block manually (same code path the auto-blocker uses).
+	block = function()
+		local ok = useAbility("Block", true)
+		print("[D Hub] manual block ->", ok, "ready:", isAbilityReady("Block"))
+		return ok
+	end,
 	stop = function()
 		pcall(function() if Window and Window.Destroy then Window:Destroy() end end)
 		for _, c in pairs(connections) do
@@ -1099,7 +1741,8 @@ getgenv().ForsakenDHub = {
 			releaseStamina()
 			releaseSpeed()
 			restoreNoclip()
-			Camera.FieldOfView = origFov
+			local cam = getCamera()
+			if cam then cam.FieldOfView = origFov end
 		end)
 		getgenv().ForsakenDHub = nil
 	end,
