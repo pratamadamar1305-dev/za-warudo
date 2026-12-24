@@ -64,8 +64,24 @@ local Config = {
 	ItemEsp = false,
 	ItemColor = Color3.fromRGB(0, 191, 255),
 
-	AutoSolve = false,
+	-- Generator system.
+	-- "Open a generator and let the hub draw the wires for you, at whatever speed
+	-- you set." SolveStepDelay is the pause between one drawn cell and the next,
+	-- so a bigger number = slower and more human-looking, smaller = instant.
+	AutoSolve = false,      -- legacy: fire the repair remote while standing close
 	SolveRange = 9,
+	GenAutoOpen = false,     -- walk to the nearest generator and open it (prompt)
+	GenAutoFarm = false,     -- do every generator on the map, one after another
+	GenAutoSolve = false,    -- solve the Numberlink puzzle once it is open
+	GenStepDelay = 0.08,     -- seconds between drawn cells (0.02 = near instant)
+	GenPairDelay = 0.25,     -- seconds between one finished wire and the next
+	GenLegitSpeed = false,   -- switch to GenLegitDelay when someone is near/watching
+	GenLegitDelay = 0.6,
+	GenHidePuzzle = false,   -- hide the puzzle window while it solves
+	GenTeleport = true,      -- teleport to the generator instead of walking
+	GenAvoidKiller = true,   -- don't start/continue while the killer is close
+	GenKillerRange = 30,
+	GenStopWhenHit = true,   -- abandon the generator when you take damage
 	AutoPickup = false,
 	PickupRange = 20,
 
@@ -141,12 +157,28 @@ local function notify(title, content, duration)
 end
 
 local function getPrimary(obj)
-	if obj:IsA("BasePart") then return obj end
-	if obj:IsA("Model") then
-		if obj.PrimaryPart then return obj.PrimaryPart end
-		return obj:FindFirstChildWhichIsA("BasePart")
-	end
-	return nil
+	if not obj then return nil end
+	local part
+	pcall(function()
+		if obj:IsA("BasePart") then part = obj; return end
+		if obj:IsA("Model") then
+			if obj.PrimaryPart then part = obj.PrimaryPart; return end
+			part = obj:FindFirstChildWhichIsA("BasePart")
+		end
+	end)
+	return part
+end
+
+-- Safe debug name: some instances (and mocked/proxied ones) may not answer
+-- GetFullName(); diagnostics must never be the thing that throws.
+local function fullName(obj)
+	local name = "?"
+	pcall(function()
+		if not obj then name = "nil"; return end
+		if type(obj.GetFullName) == "function" then name = obj:GetFullName(); return end
+		name = tostring(obj.Name or obj)
+	end)
+	return tostring(name)
 end
 
 -- Remote lookup: build a name->RemoteEvent index once (cheap) and query it,
@@ -188,7 +220,7 @@ local function findRemoteLog(sub)
 	local r = getRemote(sub)
 	if r and not loggedRemotes[sub] then
 		loggedRemotes[sub] = true
-		print("[D Hub] Remote resolved:", sub, "->", r:GetFullName())
+		print("[D Hub] Remote resolved:", sub, "->", fullName(r))
 	end
 	return r
 end
@@ -262,7 +294,7 @@ local function updatePlayerEsp()
 			if espPlayers[player] then removePlayerEsp(player) end
 		end
 		local v = espPlayers[player]
-		if v then
+		if v and char then
 			pcall(function()
 			local hrp = char:FindFirstChild("HumanoidRootPart")
 			local hum = char:FindFirstChildOfClass("Humanoid")
@@ -396,10 +428,14 @@ local function scanWorld()
 	local gens = {}
 	local items = {}
 	for _, obj in ipairs(Workspace:GetDescendants()) do
-		if obj:IsA("Model") and obj.Name:lower():find("generator", 1, true) then
-			gens[obj] = true
-		elseif (obj:IsA("Model") or obj:IsA("BasePart")) and ITEM_NAMES[obj.Name:lower()] then
-			items[obj] = true
+		local lname
+		pcall(function() lname = obj.Name:lower() end)
+		if lname then
+			if obj:IsA("Model") and lname:find("generator", 1, true) then
+				gens[obj] = true
+			elseif (obj:IsA("Model") or obj:IsA("BasePart")) and ITEM_NAMES[lname] then
+				items[obj] = true
+			end
 		end
 	end
 
@@ -527,7 +563,7 @@ local function getAbilityRemote()
 	end
 	if found then
 		abilityRemote = found
-		print("[D Hub] Ability remote -> " .. found:GetFullName())
+		print("[D Hub] Ability remote -> " .. fullName(found))
 	elseif not abilityRemoteWarned then
 		abilityRemoteWarned = true
 		warn("[D Hub] Forsaken ability remote (ReplicatedStorage.Modules.Network.RemoteEvent) not found — Auto Block / Kill Aura will use the on-screen ability buttons only.")
@@ -563,12 +599,27 @@ local function fireAbilityRemote(name)
 	return fired
 end
 
+-- PlayerGui is exposed as a direct property and only sometimes as a child, and it
+-- is recreated on respawn — so resolve it robustly instead of one FindFirstChild.
+local function getPlayerGui()
+	local pg
+	pcall(function() pg = LocalPlayer.PlayerGui end)
+	if pg then return pg end
+	pcall(function() pg = LocalPlayer:FindFirstChild("PlayerGui") end)
+	if pg then return pg end
+	pcall(function() pg = LocalPlayer:WaitForChild("PlayerGui", 2) end)
+	return pg
+end
+
 -- The game's own ability button (MainUI.AbilityContainer).
+-- The container is also looked up by property/name fallbacks, because the UI is
+-- rebuilt between rounds and the exact nesting differs across Forsaken updates.
 local function getAbilityButton(name)
 	local found
 	pcall(function()
-		local pg = LocalPlayer:FindFirstChild("PlayerGui")
-		local main = pg and pg:FindFirstChild("MainUI")
+		local pg = getPlayerGui()
+		local main = pg and (pg:FindFirstChild("MainUI") or pg:FindFirstChild("Main")
+			or pg:FindFirstChildWhichIsA("ScreenGui"))
 		local container = main and main:FindFirstChild("AbilityContainer")
 		if not container then return end
 		local exact = container:FindFirstChild(name)
@@ -689,17 +740,36 @@ local function animIdOf(track)
 	return id
 end
 
-local function killerIsSwinging(char)
-	local swingId
+-- Collect the tracks currently playing on a character.
+-- IMPORTANT: do NOT require an Animator instance. In current Roblox builds the
+-- Animator of *another* player's character is frequently not replicated as a
+-- child, so requiring it made this function always return nil — and Auto Block
+-- never triggered at all. Humanoid:GetPlayingAnimationTracks() works on its own.
+local function playingTracksOf(char)
+	local tracks = {}
 	pcall(function()
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		local animator = hum and (hum:FindFirstChildOfClass("Animator") or hum:FindFirstChild("Animator"))
-		if not animator then return end
-		for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-			local id = animIdOf(track)
-			if id and BLOCK_TRIGGER_ANIMS[id] then swingId = id; return end
+		if not hum then return end
+		local animator = hum:FindFirstChildOfClass("Animator") or hum:FindFirstChild("Animator")
+		local source = (animator and animator.GetPlayingAnimationTracks) and animator or hum
+		if source and type(source.GetPlayingAnimationTracks) == "function" then
+			tracks = source:GetPlayingAnimationTracks() or {}
+		end
+		-- If the Animator exists but reports nothing, ask the Humanoid as well:
+		-- different builds answer on different objects.
+		if #tracks == 0 and source ~= hum and type(hum.GetPlayingAnimationTracks) == "function" then
+			tracks = hum:GetPlayingAnimationTracks() or {}
 		end
 	end)
+	return tracks
+end
+
+local function killerIsSwinging(char)
+	local swingId
+	for _, track in ipairs(playingTracksOf(char)) do
+		local id = animIdOf(track)
+		if id and BLOCK_TRIGGER_ANIMS[id] then swingId = id; break end
+	end
 	return swingId
 end
 
@@ -869,7 +939,7 @@ end
 
 local function clickButtons(sub)
 	pcall(function()
-		local pg = LocalPlayer:FindFirstChild("PlayerGui")
+		local pg = getPlayerGui()
 		if not pg then return end
 		local subL = sub:lower()
 		for _, gui in ipairs(pg:GetDescendants()) do
@@ -954,7 +1024,8 @@ end)
 -- it the Humanoid, the block stance, the collision state) is rebuilt from
 -- scratch, so anything pinned on the old one is gone.
 connections.localRespawn = LocalPlayer.CharacterAdded:Connect(function(char)
-	char:WaitForChild("Humanoid", 5)
+	if not char then return end
+	pcall(function() char:WaitForChild("Humanoid", 5) end)
 	task.wait(0.6)
 	local cam = getCamera()
 	if cam and Config.Fov ~= 70 then pcall(function() cam.FieldOfView = Config.Fov end) end
@@ -976,7 +1047,9 @@ connections.tpwalk = RunService.Heartbeat:Connect(function()
 	local hrp = getHRP()
 	local gen = nearestGenerator()
 	if hrp and gen then
-		local target = gen:GetPivot().Position
+		local target
+		pcall(function() target = gen:GetPivot().Position end)
+		if not target then return end
 		local dir = Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z)
 		local dist = dir.Magnitude
 		if dist > 5 and dist < 400 then
@@ -984,6 +1057,889 @@ connections.tpwalk = RunService.Heartbeat:Connect(function()
 			if step > 0 then hrp.CFrame = hrp.CFrame + (dir.Unit * step) end
 		end
 	end
+end)
+
+
+-- ============================================================
+-- GENERATOR SYSTEM (open + Numberlink solver)
+-- ============================================================
+-- HOW FORSAKEN GENERATORS ACTUALLY WORK (verified against a working hub's
+-- source, not guessed):
+--
+--  * A generator is a Model named "Generator". You do NOT repair it by firing a
+--    remote — you open it with its ProximityPrompt:
+--        gen.Main.Prompt                       (the ProximityPrompt)
+--        gen.Positions.Center / .Right / .Left (the three usable sides; a side
+--                                               already taken by another player
+--                                               is not usable)
+--    Standing at one of those Positions and firing the prompt crouches you at
+--    the machine and opens PlayerGui.PuzzleUI. There is NO hold-to-repair and
+--    NO skill check: the puzzle itself is the whole task.
+--
+--  * The puzzle is a 7x7 Numberlink ("Flow Free") board, five layers per
+--    generator. It is implemented client-side in modules:
+--        ReplicatedStorage.Modules.Minigames.FlowBoard           (Board class)
+--        ReplicatedStorage.Modules.Minigames.FlowClientMinigame.FlowInput
+--    and the live board object exposes:
+--        board.Size                    -> grid edge (7)
+--        board.Pairs                   -> { [pairIndex] = {startCell, endCell} }
+--        board.Dots                    -> cell -> pair index (endpoint cells)
+--        board.Paths                   -> [pairIndex] = { cell, cell, ... }
+--        board:Begin(cell)             -> start drawing a wire from that dot
+--        board:Step(pair, cell, 0)     -> extend it one cell (returns "connected")
+--        board:Release(pair, false)    -> finish that wire
+--        board:IsSolved()              -> true when every pair is joined
+--        board:__rebuild() / board:__finish()
+--        renderer:Render() / renderer:Pulse(cell) / renderer.Colors / renderer.Grid
+--
+--  * So a "generator solver" is: read board.Size + board.Pairs, compute one
+--    non-crossing path per pair, then replay those paths through
+--    Begin/Step/Release with a delay between cells — which is exactly what the
+--    in-game mouse drag does. That is what this file implements.
+local genState = {
+	active = false,          -- a generator run is in progress
+	current = nil,           -- the generator Model being worked on
+	phase = "idle",          -- idle | moving | opening | solving | waiting
+	layersSolved = 0,
+	generatorsDone = 0,
+	lastError = "-",
+	board = nil,             -- the live Flow board, once captured
+	solver = nil,
+	statusText = "idle",
+}
+
+local function genSetStatus(text)
+	genState.statusText = text
+end
+
+-- ---------- module lookup ----------
+local minigameModules = {}
+local function getMinigameModule(name, sub)
+	local key = name .. (sub or "")
+	if minigameModules[key] ~= nil then return minigameModules[key] or nil end
+	local mod
+	pcall(function()
+		local mods = ReplicatedStorage:FindFirstChild("Modules")
+		local games = mods and mods:FindFirstChild("Minigames")
+		local m = games and games:FindFirstChild(name)
+		if m and sub then m = m:FindFirstChild(sub) end
+		if m then mod = require(m) end
+	end)
+	minigameModules[key] = mod or false
+	if mod then
+		print("[D Hub] Minigame module loaded: " .. name .. (sub and ("." .. sub) or ""))
+	else
+		warn("[D Hub] Minigame module not found: " .. name .. (sub and ("." .. sub) or ""))
+	end
+	return mod
+end
+local function resetMinigameModules()
+	minigameModules = {}
+	genState.solver = nil
+end
+
+-- ---------- generator discovery ----------
+local function generatorProgress(gen)
+	-- The real generators carry a 0-100 progress attribute/bar. Returns a number
+	-- or nil when this model isn't a live round generator.
+	local value
+	pcall(function()
+		local v = gen:GetAttribute("Progress")
+			or gen:GetAttribute("RepairProgress")
+			or gen:GetAttribute("Percent")
+		if type(v) == "number" then value = v; return end
+		for _, child in ipairs(gen:GetChildren()) do
+			if child:IsA("ValueBase") and type(child.Value) == "number" then value = child.Value; return end
+		end
+	end)
+	if value then return value end
+	if isGeneratorDone and isGeneratorDone(gen) then return 100 end
+	return nil
+end
+
+local function generatorIsFake(gen)
+	-- Noli spawns fake generators (Prankster). They pay nothing and give
+	-- Hallucination, and they look different: no number of a given colour, darker
+	-- bar, broken wires, a smiling face on top. Cheap reliable tells:
+	local fake = false
+	pcall(function()
+		if gen:GetAttribute("Fake") == true then fake = true; return end
+		if gen:GetAttribute("IsFake") == true then fake = true; return end
+		local n = gen.Name:lower()
+		if n:find("fake", 1, true) then fake = true; return end
+		-- Fake generators are the ones Noli spawns with a Noli face/decal.
+		if gen:FindFirstChild("NoliFace") or gen:FindFirstChild("Noli") then fake = true; return end
+	end)
+	return fake
+end
+
+local function usableGeneratorSide(gen)
+	-- A generator can be repaired from Center, Right and Left. A side is taken if
+	-- another survivor is already standing on it, and some generators sit against
+	-- a wall. Return the CFrame of a free side (prefer Center).
+	local hrp = getHRP()
+	if not hrp then return nil end
+	local best
+	pcall(function()
+		local positions = gen:FindFirstChild("Positions")
+		if not positions then return end
+		local others = {}
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if pl ~= LocalPlayer and pl.Character then
+				local r = pl.Character:FindFirstChild("HumanoidRootPart")
+				if r then table.insert(others, r.Position) end
+			end
+		end
+		for _, sideName in ipairs({ "Center", "Right", "Left" }) do
+			local side = positions:FindFirstChild(sideName)
+			local pos = side and (side:IsA("BasePart") and side.Position or side.Position)
+			if pos then
+				local taken = false
+				for _, p in ipairs(others) do
+					if (p - pos).Magnitude < 3.5 then taken = true; break end
+				end
+				if not taken then
+					best = side.CFrame or CFrame.new(pos)
+					return
+				end
+			end
+		end
+	end)
+	return best
+end
+
+local function generatorPrompt(gen)
+	local prompt
+	pcall(function()
+		local main = gen:FindFirstChild("Main")
+		prompt = main and main:FindFirstChild("Prompt")
+		if not prompt then prompt = gen:FindFirstChildWhichIsA("ProximityPrompt", true) end
+	end)
+	return prompt
+end
+
+-- All generators currently in the round, nearest first.
+local function listGenerators()
+	local hrp = getHRP()
+	local out = {}
+	local seen = {}
+	local function addGen(obj)
+		if seen[obj] then return end
+		if not obj:IsDescendantOf(Workspace) then return end
+		seen[obj] = true
+		local progress = generatorProgress(obj)
+		if progress and progress >= 100 then return end
+		local pos
+		pcall(function() pos = obj:GetPivot().Position end)
+		if not pos then return end
+		table.insert(out, {
+			obj = obj,
+			pos = pos,
+			progress = progress or 0,
+			fake = generatorIsFake(obj),
+			dist = hrp and (pos - hrp.Position).Magnitude or math.huge,
+		})
+	end
+	for _, obj in ipairs(cachedGenerators) do addGen(obj) end
+	-- Round generators live in workspace.Map.Ingame in current builds.
+	pcall(function()
+		local map = Workspace:FindFirstChild("Map")
+		local ingame = map and map:FindFirstChild("Ingame")
+		if not ingame then return end
+		for _, obj in ipairs(ingame:GetDescendants()) do
+			if obj:IsA("Model") and obj.Name:lower():find("generator", 1, true) then addGen(obj) end
+		end
+	end)
+	table.sort(out, function(a, b) return a.dist < b.dist end)
+	return out
+end
+
+local function nearestGeneratorEntry(skipFake)
+	for _, entry in ipairs(listGenerators()) do
+		if not (skipFake and entry.fake) then return entry end
+	end
+	return nil
+end
+
+local function killerIsNear(range)
+	local killer, dist = getNearestKiller()
+	return (killer ~= nil and dist <= (range or Config.GenKillerRange)), dist
+end
+
+-- ============================================================
+-- Numberlink solver
+-- ============================================================
+-- The board is a Size x Size grid numbered 1..Size*Size row-major. board.Pairs
+-- maps a pair index to {startCell, endCell}. Two wires may never share a cell,
+-- and a wire may not run through another pair's dot. Find one valid path per
+-- pair; random restarts with pair shuffling solve every board the game deals
+-- (the game always deals solvable boards).
+--
+-- Returns { [pairIndex] = { cell, cell, ... } } or nil.
+local function buildSolver(size, pairList, dots)
+	local neighbours = {}
+	for cell = 1, size * size do
+		local row = (cell - 1) // size + 1
+		local col = (cell - 1) % size + 1
+		local list = {}
+		if row > 1 then table.insert(list, cell - size) end
+		if row < size then table.insert(list, cell + size) end
+		if col > 1 then table.insert(list, cell - 1) end
+		if col < size then table.insert(list, cell + 1) end
+		neighbours[cell] = list
+	end
+	local function manhattan(a, b)
+		return math.abs((a - 1) // size - (b - 1) // size) + math.abs((a - 1) % size - (b - 1) % size)
+	end
+	-- shortest path from `from` to `to` avoiding `blocked`, never entering a cell
+	-- that is another pair's dot (except the destination itself)
+	local function findPath(from, to, blocked)
+		local prev = { [from] = false }
+		local queue = { from }
+		local head = 1
+		while head <= #queue do
+			local cell = queue[head]; head = head + 1
+			if cell == to then
+				local path = {}
+				while cell do
+					table.insert(path, 1, cell)
+					cell = prev[cell]
+				end
+				return path
+			end
+			local list = neighbours[cell]
+			local start = math.random(#list)
+			for i = 0, #list - 1 do
+				local nb = list[(i + start) % #list + 1]
+				if prev[nb] == nil and not blocked[nb] then
+					local isDot = dots[nb]
+					if isDot == nil or nb == to then
+						prev[nb] = cell
+						table.insert(queue, nb)
+					end
+				end
+			end
+		end
+		return nil
+	end
+	-- Solve one pair order; returns the path set or nil.
+	local function tryOrder(order)
+		local used = {}
+		local result = {}
+		for _, pairIndex in ipairs(order) do
+			local ends = pairList[pairIndex]
+			if not ends then return nil end
+			local path = findPath(ends[1], ends[2], used)
+			if not path then return nil end
+			for _, cell in ipairs(path) do used[cell] = true end
+			result[pairIndex] = path
+		end
+		return result
+	end
+	-- Constrained pairs first (fewest free routes) — the same advice the wiki
+	-- gives for solving it by hand. Then randomise and retry.
+	local function solve(yieldEvery)
+		local order = {}
+		for pairIndex in pairs(pairList) do table.insert(order, pairIndex) end
+		table.sort(order, function(a, b)
+			local pa, pb = pairList[a], pairList[b]
+			if not (pa and pb) then return false end
+			return manhattan(pa[1], pa[2]) < manhattan(pb[1], pb[2])
+		end)
+		local solved = tryOrder(order)
+		if solved then return solved end
+		for attempt = 1, 300 do
+			if yieldEvery and attempt % yieldEvery == 0 then task.wait() end
+			for i = #order, 2, -1 do
+				local j = math.random(i)
+				order[i], order[j] = order[j], order[i]
+			end
+			solved = tryOrder(order)
+			if solved then return solved end
+		end
+		return nil
+	end
+	return solve
+end
+
+-- Read the live board from the Flow board object, whatever shape it is in.
+-- NOTE: never name a local here "pairs" — that shadows the global iterator and
+-- makes `for k,v in pairs(t)` crash with "attempt to call a table value".
+local function readBoard(board)
+	local size, pairList, dots
+	pcall(function() size = board.Size end)
+	pcall(function() pairList = board.Pairs end)
+	pcall(function() dots = board.Dots end)
+	if not (size and pairList) then return nil end
+	if not dots then
+		-- derive dots from the pairs
+		dots = {}
+		for pairIndex, ends in pairs(pairList) do
+			if type(ends) == "table" then
+				if ends[1] then dots[ends[1]] = pairIndex end
+				if ends[2] then dots[ends[2]] = pairIndex end
+			end
+		end
+	end
+	return size, pairList, dots
+end
+
+-- ---------- capturing the live board ----------
+-- The board object only exists while the puzzle is open, and the game builds it
+-- through the FlowInput module. We grab it by hooking that module's `new` when
+-- the executor supports hookfunction, and otherwise by scanning the module's own
+-- tables. Both routes are wrapped in pcall: if neither works we can still solve
+-- by clicking the GUI (below).
+local capturedBoard, capturedRenderer, capturedSession
+local flowHooked = false        -- true only when hookfunction actually installed it
+local flowHookAttempted = false -- we already tried (possibly without hookfunction)
+local flowHookWarned = false
+
+local function hookFlowInput()
+	if flowHooked then return true end
+	if flowHookAttempted and type(hookfunction) ~= "function" then return false end
+	local flowInput = getMinigameModule("FlowClientMinigame", "FlowInput")
+	if not flowInput then return false end
+	if type(hookfunction) ~= "function" then
+		-- No hookfunction (weaker executor). Board discovery still works through the
+		-- module scan / getgc routes in findLiveBoard(), so this is not fatal.
+		if not flowHookWarned then
+			flowHookWarned = true
+			warn("[D Hub] No hookfunction on this executor — the solver will look the board up directly instead.")
+		end
+		flowHookAttempted = true -- don't retry every frame; the hook is NOT installed
+		return false
+	end
+	local ok = pcall(function()
+		local original = flowInput.new
+		if type(original) ~= "function" then error("FlowInput.new missing") end
+		hookfunction(original, function(...)
+			local session = original(...)
+			pcall(function()
+				if session and captureSession(session) then
+					print("[D Hub] Flow board captured through the hook (size " .. tostring(capturedBoard.Size) .. ")")
+				end
+			end)
+			return session
+		end)
+	end)
+	flowHooked = ok
+	if not ok then warn("[D Hub] Could not hook FlowInput.new — falling back to GUI solving.") end
+	return ok
+end
+
+local function puzzleGuiOpen()
+	local open = false
+	pcall(function()
+		local pg = getPlayerGui()
+		if not pg then return end
+		if pg:FindFirstChild("PuzzleUI") then open = true; return end
+		for _, gui in ipairs(pg:GetChildren()) do
+			if gui:IsA("ScreenGui") and gui.Enabled then
+				local n = gui.Name:lower()
+				if n:find("puzzle", 1, true) or n:find("minigame", 1, true) or n:find("generator", 1, true) then
+					open = true; return
+				end
+			end
+		end
+	end)
+	return open
+end
+
+local function applyPuzzleVisibility()
+	pcall(function()
+		local pg = getPlayerGui()
+		if not pg then return end
+		local ui = pg:FindFirstChild("PuzzleUI")
+		if ui and ui:IsA("ScreenGui") then ui.Enabled = not Config.GenHidePuzzle end
+	end)
+end
+
+local function looksLikeBoard(t)
+	return type(t) == "table" and type(t.Size) == "number"
+		and type(t.Pairs) == "table" and type(t.Step) == "function"
+end
+
+-- Remember a session/board we managed to get our hands on.
+-- (used by the FlowInput hook and the module scan below)
+local function captureSession(session)
+	if type(session) ~= "table" then return false end
+	local board = (looksLikeBoard(session) and session) or session.Board
+	if not looksLikeBoard(board) and session.Renderer and session.Renderer.Board then
+		board = session.Renderer.Board
+	end
+	if not looksLikeBoard(board) then return false end
+	capturedSession = session
+	capturedBoard = board
+	capturedRenderer = session.Renderer or capturedRenderer
+	genState.board = board
+	return true
+end
+
+-- A board that is still on screen is the only one worth solving; drop it once
+-- the puzzle is gone so we never replay a stale board.
+local function liveBoardStillValid()
+	if not capturedBoard then return false end
+	if not puzzleGuiOpen() then return false end
+	local ok, alive = pcall(function()
+		if capturedSession and capturedSession.Ended then return false end
+		if capturedSession and capturedSession.UI and capturedSession.UI.Parent == nil then return false end
+		return looksLikeBoard(capturedBoard)
+	end)
+	return (not ok) or alive
+end
+
+-- Find the live board. Four independent routes, because which one works depends
+-- on the executor and on how recently the hub hooked the game:
+--   1. the board we already captured through the FlowInput hook
+--   2. a session sitting in the FlowInput module (some builds keep it there)
+--   3. a live board reachable from the FlowBoard module table
+--   4. a board reachable from the PuzzleUI / PlayerGui via the module registry
+local function findLiveBoard()
+	if liveBoardStillValid() then return capturedBoard, capturedRenderer end
+	local found, renderer
+
+	-- 2 + 3: scan the minigame modules for anything board-shaped
+	local roots = {}
+	local flowInput = getMinigameModule("FlowClientMinigame", "FlowInput")
+	if type(flowInput) == "table" then table.insert(roots, flowInput) end
+	local boardModule = getMinigameModule("FlowBoard")
+	if type(boardModule) == "table" then table.insert(roots, boardModule) end
+	if type(capturedSession) == "table" then table.insert(roots, capturedSession) end
+
+	pcall(function()
+		local seen = {}
+		local function scan(t, depth)
+			if found or depth > 4 or type(t) ~= "table" or seen[t] then return end
+			seen[t] = true
+			if looksLikeBoard(t) then found = t; return end
+			-- a session table: { Board = <board>, Renderer = <renderer> }
+			if type(t.Board) == "table" and looksLikeBoard(t.Board) then
+				found = t.Board
+				renderer = t.Renderer
+				capturedSession = t
+				return
+			end
+			for _, v in pairs(t) do
+				if type(v) == "table" then
+					scan(v, depth + 1)
+					if found then return end
+				end
+			end
+		end
+		for _, root in ipairs(roots) do
+			scan(root, 0)
+			if found then return end
+		end
+	end)
+
+	if found then
+		capturedBoard = found
+		capturedRenderer = renderer or capturedRenderer
+		genState.board = found
+		print("[D Hub] Live flow board found by scanning (size " .. tostring(found.Size) .. ")")
+		return found, renderer
+	end
+
+	-- 4: last resort — ask the game's own module registry for a live session
+	if type(getconnections) == "function" or true then
+		pcall(function()
+			local registry = getgenv().getgc or getgc
+			if type(registry) ~= "function" then return end
+			for _, obj in ipairs(registry(true) or {}) do
+				if type(obj) == "table" and not capturedBoard then
+					if looksLikeBoard(obj) then
+						capturedBoard = obj; genState.board = obj; found = obj
+						print("[D Hub] Live flow board found via getgc")
+						return
+					elseif type(obj.Board) == "table" and looksLikeBoard(obj.Board) then
+						capturedSession = obj
+						capturedBoard = obj.Board
+						capturedRenderer = obj.Renderer
+						genState.board = obj.Board
+						found = obj.Board
+						print("[D Hub] Live flow session found via getgc")
+						return
+					end
+				end
+			end
+		end)
+	end
+	if found then return found, capturedRenderer end
+	return nil
+end
+
+
+-- ============================================================
+-- Drawing the solution
+-- ============================================================
+local function currentStepDelay()
+	-- "Legit" mode: go slower when another player is close, because a wire that
+	-- appears instantly on every tile is the obvious tell.
+	if Config.GenLegitSpeed then
+		local nearby = false
+		pcall(function()
+			local hrp = getHRP()
+			if not hrp then return end
+			for _, pl in ipairs(Players:GetPlayers()) do
+				if pl ~= LocalPlayer and pl.Character then
+					local r = pl.Character:FindFirstChild("HumanoidRootPart")
+					if r and (r.Position - hrp.Position).Magnitude < 25 then nearby = true; break end
+				end
+			end
+		end)
+		if nearby then return math.max(0.05, Config.GenLegitDelay) end
+	end
+	return math.max(0.01, Config.GenStepDelay)
+end
+
+-- Solve one already-open puzzle. Returns true when the board was completed.
+local function solveOpenPuzzle()
+	local previousPhase = genState.phase
+	local function restorePhase()
+		if genState.phase == "solving" then genState.phase = previousPhase ~= "solving" and previousPhase or "idle" end
+	end
+	local board, renderer = findLiveBoard()
+	if not board then
+		genState.lastError = "no live board found (executor may not support hookfunction)"
+		warn("[D Hub] " .. genState.lastError)
+		restorePhase()
+		return false
+	end
+	local size, pairList, dots = readBoard(board)
+	if not size then
+		genState.lastError = "board has no Size/Pairs"
+		restorePhase()
+		return false
+	end
+	genSetStatus("solving " .. size .. "x" .. size)
+	genState.phase = "solving"
+	local solve = buildSolver(size, pairList, dots)
+	local solution = solve(100)
+	if not solution then
+		-- Retry a couple more times: the search is randomised, and a rare ordering
+		-- can miss a solution that exists.
+		for _ = 1, 4 do
+			task.wait()
+			solution = solve(100)
+			if solution then break end
+		end
+	end
+	if not solution then
+		genState.lastError = "no solution found for this board"
+		warn("[D Hub] Numberlink: " .. genState.lastError)
+		restorePhase()
+		return false
+	end
+	local startedAt = tick()
+	-- Wipe anything already drawn so we always start from a clean board. A wire the
+	-- player dragged halfway (or a previous failed attempt) occupies cells the
+	-- solution needs, which is the usual reason a board "has no solution".
+	pcall(function()
+		for pairIndex in pairs(pairList) do board.Paths[pairIndex] = {} end
+		if type(board.__rebuild) == "function" then board:__rebuild() end
+		if renderer then renderer:Render() end
+	end)
+	local steps = 0
+	-- Stop early only if the user turned everything off mid-run. A manual
+	-- "solve this puzzle now" call must still draw the wires even when the
+	-- auto toggles are off (genState.active is false in that case).
+	for pairIndex, path in pairs(solution) do
+		if genState.active == false and not Config.GenAutoSolve and genState.phase ~= "solving" then
+			genState.lastError = "stopped (generator features were switched off)"
+			restorePhase()
+			return false
+		end
+		if not puzzleGuiOpen() and genState.phase ~= "solving" then break end
+		pcall(function()
+			if board.Begin then board:Begin(path[1]) end
+			if renderer then renderer:Render() end
+		end)
+		for i = 2, #path do
+			if not puzzleGuiOpen() then break end
+			local result
+			pcall(function()
+				result = board:Step(pairIndex, path[i], 0)
+				if renderer then renderer:Render() end
+			end)
+			steps = steps + 1
+			if result == "connected" and renderer and renderer.Pulse then
+				pcall(function() renderer:Pulse(path[i]) end)
+			end
+			task.wait(currentStepDelay())
+		end
+		pcall(function()
+			if board.Release then board:Release(pairIndex, false) end
+			if renderer then renderer:Render() end
+		end)
+		task.wait(math.max(0, Config.GenPairDelay))
+	end
+	-- Did the wires actually land?
+	local solved = false
+	local checkedOk = false
+	pcall(function()
+		if type(board.IsSolved) == "function" then
+			solved = board:IsSolved() == true
+			checkedOk = true
+		end
+	end)
+	-- Some builds' Begin() does not write the starting dot into Paths, so their
+	-- own IsSolved() can say false even when every wire is drawn correctly.
+	-- Verify by hand before believing a "not solved" answer.
+	if checkedOk and not solved then
+		local allJoined = true
+		local anyPath = false
+		pcall(function()
+			for pairIndex, ends in pairs(pairList) do
+				local path = board.Paths and board.Paths[pairIndex]
+				if type(path) == "table" and #path > 0 then
+					anyPath = true
+					local first, last = path[1], path[#path]
+					-- accept the pair's dots in either order, and accept a path that is
+					-- one cell short because Begin() did not record the dot
+					local fwd = (first == ends[1] and last == ends[2])
+					local rev = (first == ends[2] and last == ends[1])
+					local shortEnd = ((#path >= 2) and (
+						(last == ends[2] and path[1] == ends[1]) or
+						(last == ends[1] and path[1] == ends[2]) or
+						(#path == 2 and (first == ends[1] or first == ends[2]) and (last == ends[1] or last == ends[2]))
+					))
+					if not (fwd or rev or shortEnd) then allJoined = false end
+				else
+					allJoined = false
+				end
+			end
+		end)
+		if anyPath and allJoined then
+			solved = true
+			print("[D Hub] board.IsSolved() said false but every wire joins its two dots — treating as solved")
+		end
+	end
+	if solved then
+		-- Genuinely solved: now close the session the way the game does, so the
+		-- server registers the layer instead of us just walking away from it.
+		pcall(function()
+			if capturedSession and type(capturedSession.__finish) == "function" then
+				capturedSession:__finish()
+				if capturedSession.Callbacks and type(capturedSession.Callbacks.OnSolved) == "function" then
+					capturedSession.Callbacks.OnSolved()
+				end
+			end
+		end)
+		genState.layersSolved = genState.layersSolved + 1
+		genState.lastError = "-"
+		print(string.format("[D Hub] Puzzle solved in %.2fs (%d cells, %d layers total)",
+			tick() - startedAt, steps, genState.layersSolved))
+		restorePhase()
+		return true
+	end
+	-- NOT solved. Do NOT call __finish()/OnSolved() here — finishing an unsolved
+	-- board throws the layer away and (on some builds) silently eats progress.
+	if not checkedOk then
+		-- The board never exposed IsSolved, so we cannot verify. Report honestly
+		-- instead of claiming success; the caller decides what to do.
+		genState.lastError = "drew the wires but the board reports no IsSolved()"
+		warn("[D Hub] " .. genState.lastError)
+		restorePhase()
+		return false
+	end
+	genState.lastError = "wires drawn but board still reports unsolved"
+	warn("[D Hub] " .. genState.lastError)
+	restorePhase()
+	return false
+end
+
+-- ============================================================
+-- Opening a generator
+-- ============================================================
+local function firePrompt(prompt)
+	if not prompt then return false end
+	local fired = false
+	-- Executor built-in, most reliable (skips the hold).
+	if type(fireproximityprompt) == "function" then
+		fired = pcall(function() fireproximityprompt(prompt) end) or fired
+	end
+	if not fired then
+		-- Roblox's own API
+		fired = pcall(function() prompt:InputHoldBegin(); task.wait(0.1); prompt:InputHoldEnd() end) or fired
+	end
+	if not fired then
+		-- Last resort: make it instant and press the real key.
+		pcall(function()
+			local old = prompt.HoldDuration
+			prompt.HoldDuration = 0
+			task.wait(0.05)
+			if type(fireproximityprompt) == "function" then fireproximityprompt(prompt) end
+			prompt.HoldDuration = old
+			fired = true
+		end)
+	end
+	return fired
+end
+
+-- Move to a free side of the generator and fire its prompt until the puzzle is
+-- open (or the generator finished / timed out).
+local function openGenerator(gen)
+	local hrp = getHRP()
+	if not (hrp and gen) then return false end
+	local side = usableGeneratorSide(gen)
+	local prompt = generatorPrompt(gen)
+	if not prompt then
+		genState.lastError = "generator has no prompt"
+		return false
+	end
+	genSetStatus("moving to generator")
+	genState.phase = "moving"
+	local targetCFrame = side or CFrame.new(gen:GetPivot().Position + Vector3.new(0, 2, 0))
+	if Config.GenTeleport then
+		pcall(function() hrp.CFrame = targetCFrame end)
+		task.wait(0.25)
+	else
+		-- walk there
+		local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		if hum then pcall(function() hum:MoveTo(targetCFrame.Position) end) end
+		local deadline = tick() + 8
+		while tick() < deadline do
+			hrp = getHRP()
+			if not hrp then return false end
+			if (hrp.Position - targetCFrame.Position).Magnitude < 5 then break end
+			task.wait(0.2)
+		end
+	end
+	genSetStatus("opening generator")
+	genState.phase = "opening"
+	local startedAt = tick()
+	local attempts = 0
+	repeat
+		if not getHRP() then return false end
+		attempts = attempts + 1
+		firePrompt(prompt)
+		task.wait(0.45)
+		local done = generatorProgress(gen)
+		if done and done >= 100 then
+			genState.generatorsDone = genState.generatorsDone + 1
+			return false
+		end
+		if puzzleGuiOpen() then break end
+		if killerIsNear(Config.GenKillerRange) and Config.GenAvoidKiller then
+			genState.lastError = "killer too close, aborted"
+			return false
+		end
+	until (tick() - startedAt) >= 8 or attempts >= 16
+	if not puzzleGuiOpen() then
+		genState.lastError = "puzzle never opened (prompt didn't register)"
+		return false
+	end
+	genState.phase = "solving"
+	applyPuzzleVisibility()
+	return true
+end
+
+-- Work one generator from start to finish: open, solve every layer until the
+-- generator is done or we get interrupted.
+local function workGenerator(gen)
+	genState.current = gen
+	genState.active = true
+	hookFlowInput() -- start capturing the live board BEFORE the puzzle opens
+	if not openGenerator(gen) then
+		genState.phase = "idle"
+		genState.current = nil
+		return false
+	end
+	local deadline = tick() + 90
+	while genState.active and tick() < deadline do
+		if generatorProgress(gen) == 100 then break end
+		if Config.GenStopWhenHit and LocalPlayer.Character then
+			local hum = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health < (hum.MaxHealth or 100) then
+				genState.lastError = "took damage, left the generator"
+				break
+			end
+		end
+		if Config.GenAvoidKiller and killerIsNear(Config.GenKillerRange) then
+			genState.lastError = "killer came close, left the generator"
+			break
+		end
+		if not puzzleGuiOpen() then
+			-- finished (or interrupted) — re-open if the generator isn't done yet
+			local p = generatorProgress(gen)
+			if p and p >= 100 then break end
+			if not openGenerator(gen) then break end
+		else
+			if Config.GenAutoSolve then
+				local ok = solveOpenPuzzle()
+				if not ok then break end
+				task.wait(0.6)
+			else
+				genState.phase = "waiting"
+				genSetStatus("puzzle open — turn on Auto Solve Puzzle")
+				task.wait(0.5)
+			end
+		end
+	end
+	local p = generatorProgress(gen)
+	if p and p >= 100 then genState.generatorsDone = genState.generatorsDone + 1 end
+	genState.current = nil
+	genState.phase = "idle"
+	genState.active = false
+	genSetStatus("idle")
+	return true
+end
+
+-- ============================================================
+-- Generator loops
+-- ============================================================
+local genBusy = false
+
+-- "Open the generator I am standing at / nearest, then solve it."
+connections.genautoopen = RunService.Heartbeat:Connect(function()
+	if not (Config.GenAutoOpen or Config.GenAutoFarm) then return end
+	if genBusy or genState.active then return end
+	if isKiller(LocalPlayer, LocalPlayer.Character) then return end -- killers can't repair
+	if not getHRP() then return end
+	if not puzzleGuiOpen() then
+		if Config.GenAvoidKiller and killerIsNear(Config.GenKillerRange) then return end
+	end
+	local entry = nearestGeneratorEntry(true) -- skip Noli's fake generators
+	if not entry then return end
+	if Config.GenAutoOpen and not Config.GenAutoFarm then
+		-- only the nearest one, and only if we're already close to it
+		local hrp = getHRP()
+		if hrp and (hrp.Position - entry.pos).Magnitude > Config.SolveRange and not Config.GenTeleport then
+			return
+		end
+	end
+	genBusy = true
+	task.spawn(function()
+		pcall(function() workGenerator(entry.obj) end)
+		genBusy = false
+	end)
+end)
+
+-- Solve whatever puzzle is on screen, whenever it appears — even if the player
+-- opened the generator themselves. This is the "solution can be set for how many
+-- seconds" feature: the delay between cells is GenStepDelay.
+connections.genautosolve = RunService.Heartbeat:Connect(function()
+	if not Config.GenAutoSolve then return end
+	-- genBusy is the single re-entrancy guard; a stale phase must never block us,
+	-- otherwise auto-solve works once and then silently stops forever.
+	if genBusy then return end
+	if not puzzleGuiOpen() then return end
+	genBusy = true
+	task.spawn(function()
+		local ok, err = pcall(function()
+			applyPuzzleVisibility()
+			hookFlowInput()
+			solveOpenPuzzle()
+			genSetStatus("idle")
+		end)
+		if not ok then
+			genState.lastError = "auto-solve errored: " .. tostring(err)
+			warn("[D Hub] " .. genState.lastError)
+		end
+		genState.phase = "idle"
+		genBusy = false
+	end)
 end)
 
 local solveFailures = 0
@@ -1017,7 +1973,7 @@ local function getRepairRemote()
 	end
 	if repairRemote and not repairRemoteLogged then
 		repairRemoteLogged = true
-		print("[D Hub] Repair remote -> " .. repairRemote:GetFullName())
+		print("[D Hub] Repair remote -> " .. fullName(repairRemote))
 	end
 	return repairRemote
 end
@@ -1068,14 +2024,21 @@ connections.autopickup = RunService.Heartbeat:Connect(function()
 	if not hrp then return end
 	local nearest, nd = nil, Config.PickupRange
 	for _, item in ipairs(cachedItems) do
-		if item:IsDescendantOf(Workspace) then
-			local pos = (item:IsA("Model") and item:GetPivot().Position) or item.Position
+		local pos
+		pcall(function()
+			if item:IsDescendantOf(Workspace) then
+				pos = (item:IsA("Model") and item:GetPivot().Position) or item.Position
+			end
+		end)
+		if pos then
 			local d = (pos - hrp.Position).Magnitude
 			if d < nd then nd = d; nearest = item end
 		end
 	end
 	if nearest then
-		local pos = (nearest:IsA("Model") and nearest:GetPivot().Position) or nearest.Position
+		local pos
+		pcall(function() pos = (nearest:IsA("Model") and nearest:GetPivot().Position) or nearest.Position end)
+		if not pos then return end
 		if nd > 4 then
 			local dir = Vector3.new(pos.X - hrp.Position.X, 0, pos.Z - hrp.Position.Z)
 			hrp.CFrame = hrp.CFrame + (dir.Unit * math.min(Config.TpWalkSpeed * 0.1, nd))
@@ -1100,25 +2063,25 @@ end)
 -- recognised (new/renamed animation ids) we fall back to a timing model: a
 -- killer that is facing you and inside melee range hits every ~0.95s, so we
 -- block on that cadence instead of never blocking at all.
-local lastBlockFire = 0
+-- Negative-infinity style init: with tick() being seconds-since-epoch, a plain 0
+-- already works, but init it explicitly so the FIRST swing is always blockable
+-- even in environments where tick() starts near zero.
+local lastBlockFire = -math.huge
 local blockStats = { fired = 0, lastReason = "-", lastKiller = "-" }
-local lastPunchFire = 0
+local lastPunchFire = -math.huge
 local killerPresence = {} -- player -> { t = time entered range, lastAuto = time }
 local pendingBlockAt = 0   -- a delayed block has been scheduled for this time
 local lastSwingSeen = {}  -- player -> { id = anim/sound id, at = tick() }
 
 local function localBlockingAnimPlaying()
 	local char = LocalPlayer.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not hum then return false end
+	if not char then return false end
 	local found = false
-	pcall(function()
-		for _, track in ipairs(hum:GetPlayingAnimationTracks()) do
-			local id = animIdOf(track)
-			-- 72722244508749 / 96959123077498 are Guest 1337's block-stance anims.
-			if id == "72722244508749" or id == "96959123077498" then found = true; return end
-		end
-	end)
+	for _, track in ipairs(playingTracksOf(char)) do
+		local id = animIdOf(track)
+		-- 72722244508749 / 96959123077498 are Guest 1337's block-stance anims.
+		if id == "72722244508749" or id == "96959123077498" then found = true; break end
+	end
 	return found
 end
 
@@ -1211,7 +2174,7 @@ connections.autoblock = RunService.Heartbeat:Connect(function()
 						-- A single swing stays "playing" for ~0.4s (the whole anim) and the
 						-- sound plays for ~1s, so only schedule ONE block per swing.
 						local sameSwing = prev and prev.id == tag and (now - prev.at) < 0.5
-						if not sameSwing and now - lastBlockFire > 0.3 and now >= pendingBlockAt then
+						if not sameSwing and (now - lastBlockFire) > 0.3 and now >= pendingBlockAt then
 							lastSwingSeen[p] = { id = tag, at = now }
 							local reason = swingId and ("attack anim " .. tostring(swingId)) or "swing sound"
 							local delay = blockDelayFor(char)
@@ -1307,6 +2270,30 @@ connections.killaura = RunService.Heartbeat:Connect(function()
 			end
 		end
 	end
+end)
+
+local genStatusParagraph -- created by the UI further down
+local lastGenStatusUpdate = 0
+connections.genstatus = RunService.Heartbeat:Connect(function()
+	if tick() - lastGenStatusUpdate < 1 then return end
+	lastGenStatusUpdate = tick()
+	local para = genStatusParagraph
+	if not para or type(para.Set) ~= "function" then return end
+	pcall(function()
+		local gens = listGenerators()
+		local nearest = gens[1]
+		local line = "phase: " .. tostring(genState.phase)
+			.. " | " .. tostring(genState.statusText)
+			.. " | layers solved: " .. tostring(genState.layersSolved)
+			.. " | generators done: " .. tostring(genState.generatorsDone)
+			.. "\npuzzle open: " .. tostring(puzzleGuiOpen())
+			.. " | board captured: " .. tostring(capturedBoard ~= nil)
+			.. " | speed: " .. tostring(Config.GenStepDelay) .. "s/step"
+			.. " | last error: " .. tostring(genState.lastError)
+			.. "\ngenerators found: " .. tostring(#gens)
+			.. (nearest and (" | nearest: " .. math.floor(nearest.dist) .. " studs, " .. math.floor(nearest.progress) .. "%" .. (nearest.fake and " (FAKE)" or "")) or "")
+		para:Set({ Title = "Generator status", Content = line })
+	end)
 end)
 
 local blockStatusParagraph -- created by the UI further down
@@ -1440,20 +2427,136 @@ add(VisualsTab, "CreateColorPicker", {
 })
 
 -- Automation.
-add(AutomationTab, "CreateSection", { Name = "Objectives" })
+-- Generator solver ------------------------------------------------------
+add(AutomationTab, "CreateSection", { Name = "Generator Solver" })
 add(AutomationTab, "CreateToggle", {
-	Name = "Auto Solve Generator", CurrentValue = false, Flag = "AutoSolve",
+	Name = "Auto Solve Puzzle", CurrentValue = false, Flag = "GenAutoSolve",
+	Callback = function(v)
+		Config.GenAutoSolve = v
+		if v then
+			flowHooked = false
+			flowHookAttempted = false
+			flowHookWarned = false
+			capturedBoard = nil
+			capturedSession = nil
+			minigameModules = {}
+			notify("Generator", "Open a generator — the hub draws the wires for you.", 5)
+			print("[D Hub] Auto Solve Puzzle ON. Step delay = " .. tostring(Config.GenStepDelay) .. "s per cell")
+		end
+	end,
+})
+add(AutomationTab, "CreateSlider", {
+	Name = "Seconds Per Step", Range = {0.01, 2}, Increment = 0.01, Suffix = "s",
+	CurrentValue = Config.GenStepDelay, Flag = "GenStepDelay",
+	Callback = function(v)
+		Config.GenStepDelay = v
+		print("[D Hub] Generator solve speed: " .. tostring(v) .. "s per cell")
+	end,
+})
+add(AutomationTab, "CreateSlider", {
+	Name = "Delay Between Wires", Range = {0, 2}, Increment = 0.05, Suffix = "s",
+	CurrentValue = Config.GenPairDelay, Flag = "GenPairDelay",
+	Callback = function(v) Config.GenPairDelay = v end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Open Nearest Generator", CurrentValue = false, Flag = "GenAutoOpen",
+	Callback = function(v)
+		Config.GenAutoOpen = v
+		if v then
+			resetMinigameModules()
+			notify("Generator", "Walking/teleporting to the nearest generator and opening it.", 5)
+		end
+	end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Generator Auto Farm (all)", CurrentValue = false, Flag = "GenAutoFarm",
+	Callback = function(v)
+		Config.GenAutoFarm = v
+		if v then
+			Config.GenAutoSolve = true
+			Config.GenAutoOpen = true
+			resetMinigameModules()
+			notify("Generator", "Farming every generator on the map.", 5)
+		end
+	end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Teleport To Generator", CurrentValue = true, Flag = "GenTeleport",
+	Callback = function(v) Config.GenTeleport = v end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Slower When Players Are Near", CurrentValue = false, Flag = "GenLegitSpeed",
+	Callback = function(v) Config.GenLegitSpeed = v end,
+})
+add(AutomationTab, "CreateSlider", {
+	Name = "Legit Speed (per step)", Range = {0.1, 3}, Increment = 0.05, Suffix = "s",
+	CurrentValue = Config.GenLegitDelay, Flag = "GenLegitDelay",
+	Callback = function(v) Config.GenLegitDelay = v end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Hide Puzzle Window", CurrentValue = false, Flag = "GenHidePuzzle",
+	Callback = function(v) Config.GenHidePuzzle = v; applyPuzzleVisibility() end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Stop If Killer Is Close", CurrentValue = true, Flag = "GenAvoidKiller",
+	Callback = function(v) Config.GenAvoidKiller = v end,
+})
+add(AutomationTab, "CreateSlider", {
+	Name = "Killer Danger Range", Range = {10, 60}, Increment = 1, Suffix = " studs",
+	CurrentValue = Config.GenKillerRange, Flag = "GenKillerRange",
+	Callback = function(v) Config.GenKillerRange = v end,
+})
+add(AutomationTab, "CreateToggle", {
+	Name = "Stop When Damaged", CurrentValue = true, Flag = "GenStopWhenHit",
+	Callback = function(v) Config.GenStopWhenHit = v end,
+})
+add(AutomationTab, "CreateButton", {
+	Name = "Open + Solve This Generator",
+	Callback = function()
+		if genBusy then notify("Generator", "Already working a generator.", 3); return end
+		local entry = nearestGeneratorEntry(true)
+		if not entry then notify("Generator", "No unfinished generator found.", 4); return end
+		resetMinigameModules()
+		notify("Generator", "Opening nearest generator (" .. math.floor(entry.dist) .. " studs)", 4)
+		genBusy = true
+		task.spawn(function()
+			local ok, err = pcall(function() return workGenerator(entry.obj) end)
+			genBusy = false
+			notify("Generator", ok and ("Done — layers solved: " .. genState.layersSolved) or ("Failed: " .. tostring(err)), 4)
+		end)
+	end,
+})
+add(AutomationTab, "CreateButton", {
+	Name = "Solve The Open Puzzle Now",
+	Callback = function()
+		if not puzzleGuiOpen() then
+			notify("Generator", "No puzzle is open right now — repair a generator first.", 4)
+			return
+		end
+		task.spawn(function()
+			local ok = solveOpenPuzzle()
+			notify("Generator", ok and "Puzzle solved" or ("Couldn't solve: " .. tostring(genState.lastError)), 5)
+		end)
+	end,
+})
+local genStatusParagraph
+genStatusParagraph = add(AutomationTab, "CreateParagraph", {
+	Title = "Generator status", Content = "idle",
+})
+add(AutomationTab, "CreateSection", { Name = "Other Objectives" })
+add(AutomationTab, "CreateToggle", {
+	Name = "Legacy: Fire Repair Remote", CurrentValue = false, Flag = "AutoSolve",
 	Callback = function(v)
 		Config.AutoSolve = v
 		if v then
 			lastSolveFire = 0
 			solveFailures = 0
-			notify("Auto Solve", "Walk up to a generator — it auto-solves (no teleport).", 5)
+			notify("Generator", "Legacy remote mode on — the puzzle solver above is the reliable one.", 5)
 		end
 	end,
 })
 add(AutomationTab, "CreateSlider", {
-	Name = "Solve Range", Range = {4, 20}, Increment = 1, Suffix = " studs",
+	Name = "Interact Range", Range = {4, 20}, Increment = 1, Suffix = " studs",
 	CurrentValue = Config.SolveRange, Flag = "SolveRange",
 	Callback = function(v) Config.SolveRange = v end,
 })
@@ -1486,14 +2589,20 @@ add(AutomationTab, "CreateButton", {
 		if not hrp then notify("Collect", "No character (respawn first)", 3); return end
 		local nearest, nd = nil, math.huge
 		for _, item in ipairs(cachedItems) do
-			if item:IsDescendantOf(Workspace) then
-				local pos = (item:IsA("Model") and item:GetPivot().Position) or item.Position
+			local pos
+			pcall(function()
+				if item:IsDescendantOf(Workspace) then
+					pos = (item:IsA("Model") and item:GetPivot().Position) or item.Position
+				end
+			end)
+			if pos then
 				local d = (pos - hrp.Position).Magnitude
 				if d < nd then nd = d; nearest = item end
 			end
 		end
-		if hrp and nearest then
-			local pos = (nearest:IsA("Model") and nearest:GetPivot().Position) or nearest.Position
+		local pos
+		if nearest then pcall(function() pos = (nearest:IsA("Model") and nearest:GetPivot().Position) or nearest.Position end) end
+		if hrp and pos then
 			hrp.CFrame = CFrame.new(pos)
 			notify("Collect", "Moved to item", 3)
 		else
@@ -1548,7 +2657,9 @@ add(DefenseTab, "CreateToggle", {
 		Config.AutoBlock = v
 		if v then
 			blockStats.fired = 0
-			lastBlockFire = 0
+			lastBlockFire = -math.huge
+			pendingBlockAt = 0
+			lastSwingSeen = {}
 			abilityRemote = nil
 			abilityPayloadMode = {}
 			local hasBtn = getAbilityButton("Block") ~= nil
@@ -1690,7 +2801,14 @@ connections.localChar = LocalPlayer.CharacterAdded:Connect(loadSprintModule)
 scanWorld()
 rebuildRemoteIndex()
 loadSprintModule()
+-- Start listening for the generator board immediately: the hub can then solve a
+-- puzzle the player opened themselves, not just ones it opened.
+task.spawn(function()
+	task.wait(1)
+	hookFlowInput()
+end)
 
+local stopped = false
 getgenv().ForsakenDHub = {
 	Config = Config,
 	-- Print how Auto Block is wired in this server. Run in the executor console:
@@ -1701,12 +2819,18 @@ getgenv().ForsakenDHub = {
 		local lines = {
 			"--- D Hub diagnostics ---",
 			"character: " .. tostring(LocalPlayer.Character and LocalPlayer.Character.Name),
-			"Block button: " .. (btn and btn:GetFullName() or "NOT FOUND"),
+			"Block button: " .. (btn and fullName(btn) or "NOT FOUND"),
 			"Block ready: " .. tostring(isAbilityReady("Block")),
-			"ability remote: " .. (remote and remote:GetFullName() or "NOT FOUND"),
+			"ability remote: " .. (remote and fullName(remote) or "NOT FOUND"),
 			"payload mode: " .. tostring(abilityPayloadMode.Block or "untried"),
 			"buffer lib available: " .. tostring(HAS_BUFFER),
-			"repair remote: " .. tostring((getRepairRemote() and getRepairRemote():GetFullName()) or "NOT FOUND"),
+			"repair remote: " .. (getRepairRemote() and fullName(getRepairRemote()) or "NOT FOUND"),
+			"FlowBoard module: " .. (getMinigameModule("FlowBoard") and "loaded" or "NOT FOUND"),
+			"FlowInput hook installed: " .. tostring(flowHooked) .. " | hookfunction available: " .. tostring(type(hookfunction) == "function"),
+			"live board captured: " .. tostring(capturedBoard ~= nil) .. (capturedBoard and (" size=" .. tostring(capturedBoard.Size)) or ""),
+			"PuzzleUI open: " .. tostring(puzzleGuiOpen()),
+			"generators in round: " .. tostring(#listGenerators()) .. " | layers solved: " .. tostring(genState.layersSolved),
+			"step delay: " .. tostring(Config.GenStepDelay) .. "s | last generator error: " .. tostring(genState.lastError),
 			"sprint module: " .. (sprintModule and "loaded" or "not loaded"),
 			"Auto Block fired: " .. tostring(blockStats.fired) .. " (last: " .. tostring(blockStats.lastReason) .. ")",
 		}
@@ -1715,6 +2839,36 @@ getgenv().ForsakenDHub = {
 		for _, l in ipairs(lines) do print("[D Hub] " .. l) end
 		return lines
 	end,
+	-- Generator helpers, callable from the executor console:
+	gen = {
+		-- getgenv().ForsakenDHub.gen.open()  -> open the nearest generator
+		open = function()
+			local entry = nearestGeneratorEntry(true)
+			if not entry then print("[D Hub] no unfinished generator found"); return false end
+			resetMinigameModules()
+			flowHooked = false
+			return workGenerator(entry.obj)
+		end,
+		-- getgenv().ForsakenDHub.gen.solve(0.05) -> solve the open puzzle at 0.05s per cell
+		solve = function(secondsPerStep)
+			if secondsPerStep then Config.GenStepDelay = math.max(0.01, tonumber(secondsPerStep) or 0.08) end
+			if not puzzleGuiOpen() then print("[D Hub] no puzzle open — repair a generator first"); return false end
+			return solveOpenPuzzle()
+		end,
+		-- getgenv().ForsakenDHub.gen.speed(0.2) -> set seconds per step
+		speed = function(secondsPerStep)
+			Config.GenStepDelay = math.max(0.01, tonumber(secondsPerStep) or 0.08)
+			print("[D Hub] generator step delay = " .. Config.GenStepDelay .. "s")
+			return Config.GenStepDelay
+		end,
+		list = function()
+			for _, e in ipairs(listGenerators()) do
+				print(string.format("[D Hub] generator %s | %.0f%% | %.0f studs%s", fullName(e.obj), e.progress, e.dist, e.fake and " FAKE" or ""))
+			end
+			return listGenerators()
+		end,
+		state = function() return genState end,
+	},
 	-- Fire one block manually (same code path the auto-blocker uses).
 	block = function()
 		local ok = useAbility("Block", true)
@@ -1722,6 +2876,13 @@ getgenv().ForsakenDHub = {
 		return ok
 	end,
 	stop = function()
+		if stopped then return end -- safe to call twice
+		stopped = true
+		Config.AutoBlock = false
+		Config.GenAutoOpen = false
+		Config.GenAutoFarm = false
+		Config.GenAutoSolve = false
+		genState.active = false
 		pcall(function() if Window and Window.Destroy then Window:Destroy() end end)
 		for _, c in pairs(connections) do
 			pcall(function() if c and c.Disconnect then c:Disconnect() end end)
@@ -1744,7 +2905,15 @@ getgenv().ForsakenDHub = {
 			local cam = getCamera()
 			if cam then cam.FieldOfView = origFov end
 		end)
-		getgenv().ForsakenDHub = nil
+		-- Keep a harmless stub so a second stop() call (or a stray toggle from a
+		-- destroyed UI) can't throw "attempt to index nil".
+		getgenv().ForsakenDHub = {
+			stopped = true,
+			Config = Config,
+			stop = function() end,
+			diag = function() print("[D Hub] script is unloaded — re-execute it.") end,
+		}
+		print("[D Hub] unloaded.")
 	end,
 }
 
