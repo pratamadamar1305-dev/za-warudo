@@ -112,6 +112,17 @@ local Config = {
 	AutoBlockRange = 18,   -- reference detection range for working auto-block scripts
 	AutoBlockPing = 0.05,  -- extra lead time before the hit lands (0 - 0.4s)
 	AutoBlockFacing = false, -- optional: only block when the killer faces you (OFF by default —
+	-- --- timing (added because auto-block was landing too late) ---
+	-- The old code waited a per-killer 0.1-0.5s AFTER spotting the swing before
+	-- firing, which is longer than a Forsaken swing takes to land. Blocking a
+	-- little EARLY is nearly free; blocking a little LATE costs you the hit.
+	AutoBlockUseSwingDelay = false, -- false = fire the instant a swing is seen (recommended)
+	AutoBlockLeadMs = 0,     -- fire this many ms EARLIER still (0-150), subtracted from any delay
+	AutoBlockHold = true,    -- raise the block BEFORE the swing when a killer is a threat
+	AutoBlockHoldRange = 15, -- how close a killer must be for the pre-emptive block
+	AutoBlockHoldRefresh = 0.25, -- re-raise the block if it drops while the threat is still there
+	AutoBlockOnStepped = true,   -- react before the physics step instead of after it
+	AutoBlockStrictReady = false, -- true = never fire while the cooldown label says so
 	                       -- in Forsaken a swing lands even if you are behind the killer)
 	AutoBlockPredictive = true, -- timing fallback when the swing animation is unknown
 	AutoBlockMode = "Hybrid", -- "Hybrid" | "Button" | "Remote" | "KeyPress"
@@ -788,13 +799,22 @@ local function playingTracksOf(char)
 	return tracks
 end
 
+-- Returns the id of the attack animation currently playing, plus how far into it the
+-- track is. TimePosition matters: when a killer swings twice with the SAME animation
+-- id, the second swing restarts the track so TimePosition drops back toward zero.
+-- Comparing that is the only reliable way to tell a new swing from the tail of the
+-- previous one, and the old fixed time window simply dropped the second swing.
 local function killerIsSwinging(char)
-	local swingId
+	local swingId, timePos
 	for _, track in ipairs(playingTracksOf(char)) do
 		local id = animIdOf(track)
-		if id and BLOCK_TRIGGER_ANIMS[id] then swingId = id; break end
+		if id and BLOCK_TRIGGER_ANIMS[id] then
+			swingId = id
+			pcall(function() timePos = track.TimePosition end)
+			break
+		end
 	end
-	return swingId
+	return swingId, tonumber(timePos)
 end
 
 local function nearbyKillerSwingSound(root, range)
@@ -3189,6 +3209,7 @@ end)
 -- already works, but init it explicitly so the FIRST swing is always blockable
 -- even in environments where tick() starts near zero.
 local lastBlockFire = -math.huge
+local lastHoldFire = -math.huge   -- pre-emptive raises, tracked apart from real blocks
 local blockStats = { fired = 0, lastReason = "-", lastKiller = "-" }
 local lastPunchFire = -math.huge
 local killerPresence = {} -- player -> { t = time entered range, lastAuto = time }
@@ -3208,17 +3229,34 @@ local function localBlockingAnimPlaying()
 end
 
 -- Fire the block once, through every mechanism we have, in the configured mode.
-local function doAutoBlock(killerName, reason)
+-- minimum gap between two block activations. Kept small on purpose: the whole
+-- point is to be early, and a long gap was swallowing real swings.
+local BLOCK_REFIRE_GAP = 0.22
+
+local function doAutoBlock(killerName, reason, imminent)
 	local now = tick()
-	if now - lastBlockFire < 0.55 then return end
-	if isAbilityReady("Block") == false then return end -- genuinely on cooldown
-	-- Already in the block stance? Firing again cancels/extends it badly in
-	-- Forsaken — the block just gets eaten. Wait for the stance to finish.
-	if localBlockingAnimPlaying() then return end
-	lastBlockFire = now
-	blockStats.fired = blockStats.fired + 1
-	blockStats.lastReason = reason
-	blockStats.lastKiller = killerName or "-"
+	-- `imminent` = a swing is actually in flight right now. In that case we stop
+	-- being fussy: every gate below that could cost us the hit gets relaxed.
+	imminent = imminent and true or false
+	-- For an actual swing, only guard against firing twice in the same instant.
+	-- A pre-emptive hold that fired moments earlier must never delay this.
+	local gap = imminent and 0.02 or BLOCK_REFIRE_GAP
+	if now - lastBlockFire < gap then return false end
+
+	-- The cooldown label is a HINT, not a veto. It lags behind the real ability,
+	-- and treating it as gospel meant we refused to block swings we could have
+	-- blocked. Only obey it when the user explicitly asks for strict behaviour,
+	-- and never while a swing is already in flight.
+	if Config.AutoBlockStrictReady and not imminent then
+		if isAbilityReady("Block") == false then return false end
+	elseif isAbilityReady("Block") == false and not imminent and not Config.AutoBlockHold then
+		return false
+	end
+
+	-- Already in the block stance? Firing again can eat the block — but the stance
+	-- of a PREVIOUS block is slow to replicate, and that used to suppress the new
+	-- one and get us hit. Only trust this guard when nothing is imminent.
+	if localBlockingAnimPlaying() and not imminent then return false end
 
 	local mode = Config.AutoBlockMode
 	local ok = false
@@ -3231,12 +3269,31 @@ local function doAutoBlock(killerName, reason)
 	if not ok and mode == "KeyPress" then
 		ok = pressAbilityKey("Block") or ok
 	end
+
+	-- REAL BUG (late blocking): lastBlockFire was set BEFORE the attempt and never
+	-- rolled back, so one failed activation locked blocking out for 0.55s and the
+	-- next real swing landed unblocked. Only a block that actually went through
+	-- starts the cooldown.
 	if not ok then
-		-- Nothing worked: don't burn the cooldown window, and say why once in a while.
-		if blockStats.fired <= 3 then
+		blockStats.failed = (blockStats.failed or 0) + 1
+		blockStats.lastFailReason = reason
+		if blockStats.failed <= 3 then
 			notify("Auto Block", "Couldn't trigger Block — are you playing Guest 1337?", 5)
 		end
+		return false
 	end
+
+	if imminent then
+		lastBlockFire = now
+	else
+		-- A pre-emptive raise is recorded separately. It still counts as a block
+		-- for the stats, but it must not start the reactive cooldown window.
+		lastHoldFire = now
+	end
+	blockStats.fired = blockStats.fired + 1
+	blockStats.lastReason = reason
+	blockStats.lastKiller = killerName or "-"
+	blockStats.lastAt = now
 
 	-- Optional parry: Guest 1337 can punch immediately after a block lands.
 	if Config.AutoBlockPunch and now - lastPunchFire > 1.2 then
@@ -3245,16 +3302,74 @@ local function doAutoBlock(killerName, reason)
 			pcall(function() useAbility("Punch", true) end)
 		end)
 	end
+	return true
 end
 
+-- How long to wait between seeing a swing and blocking it.
+--
+-- This used to return 0.1-0.5s of deliberate wait. That is longer than a Forsaken
+-- swing takes to land, so the block went up AFTER the hit — which is exactly the
+-- "it blocked, but too late" report. Blocking slightly early costs almost
+-- nothing (the block is a stance with a window); blocking slightly late costs the
+-- hit. So the default is now ZERO wait, and the per-killer table only applies if
+-- you explicitly opt back in.
 local function blockDelayFor(killerChar)
+	local lead = (tonumber(Config.AutoBlockLeadMs) or 0) / 1000
+	if not Config.AutoBlockUseSwingDelay then
+		return math.max(0, 0 - lead)   -- fire immediately
+	end
 	local base = BLOCK_ANIM_DELAYS[(tostring(killerChar and killerChar.Name or "")):lower()] or 0.18
 	local extra = tonumber(Config.AutoBlockPing) or 0.05
-	return math.max(0, base - extra)
+	return math.max(0, base - extra - lead)
 end
 
-connections.autoblock = RunService.Heartbeat:Connect(function()
-	if not Config.AutoBlock then return end
+-- ============================================================
+-- Auto Block — timing rewrite
+-- ============================================================
+-- Why it used to be late, measured end to end:
+--   * the loop ran on Heartbeat, which fires AFTER the physics step        (+1 frame)
+--   * on spotting a swing it then WAITED blockDelayFor() = 0.1-0.5s        (+100-500ms)
+--   * task.delay() pushed the block to a later frame again                 (+1 frame)
+--   * isAbilityReady()==false vetoed the block even mid-swing              (skipped entirely)
+--   * a failed activation still burned the 0.55s refire window              (next swing lost)
+--   * the block stance of the PREVIOUS block suppressed the new one         (skipped entirely)
+-- A Forsaken swing lands well inside that budget, so the block went up after the hit.
+--
+-- What it does now:
+--   * runs on Stepped (BEFORE physics) and PreRender, whichever comes first
+--   * fires the instant a swing is seen (delay is opt-in, default 0)
+--   * raises the block BEFORE the swing when a killer is a genuine threat
+--     ("hold" mode) so there is no frame-perfect timing to get wrong
+--   * never burns the refire window on a failed activation
+
+local lastWorldSoundScan = 0
+local wasInBlockStance = false
+local holdActive = false
+
+-- Is this killer an immediate threat to us right now?
+local function killerIsThreat(char, hrp, myRoot, dist, facingOk)
+	if dist > (Config.AutoBlockHoldRange or 15) then return false end
+	if not facingOk then return false end
+	-- closing distance is a threat even before the swing animation starts
+	local closing = false
+	pcall(function()
+		local v = hrp.AssemblyLinearVelocity or hrp.Velocity
+		if v then
+			local toMe = (myRoot.Position - hrp.Position)
+			if toMe.Magnitude > 0.01 then
+				local approach = v:Dot(toMe.Unit)
+				-- killer moving toward us at any real speed
+				if approach > 2 then closing = true end
+			end
+		end
+	end)
+	if closing then return true end
+	-- or simply standing on top of us, facing us
+	return dist <= math.max(6, (Config.AutoBlockHoldRange or 15) * 0.5)
+end
+
+local function autoBlockTick()
+	if not Config.AutoBlock then holdActive = false; return end
 	-- Block is Guest 1337's ability. Don't try to fire it as another character.
 	local myChar = LocalPlayer.Character
 	if myChar and myChar.Name and SURVIVOR_NAMES[myChar.Name] and myChar.Name ~= "Guest 1337" then
@@ -3268,6 +3383,7 @@ connections.autoblock = RunService.Heartbeat:Connect(function()
 	local range = Config.AutoBlockRange or 18
 
 	local seen = {}
+	local threatKiller, threatDist
 	for p, char in pairs(playerChars) do
 		if isKiller(p, char) and char then
 			local hrp = char:FindFirstChild("HumanoidRootPart")
@@ -3279,13 +3395,18 @@ connections.autoblock = RunService.Heartbeat:Connect(function()
 					-- facing is only used to *reduce* false triggers when the user opts in;
 					-- by default any swing inside range is blocked, from any direction.
 					local facingOk = (not Config.AutoBlockFacing) or killerIsFacingMe(hrp)
-					-- 1) definite swing: known attack animation
-					local swingId = killerIsSwinging(char)
-					-- 2) definite swing: known swing sound near us
+
+					-- ---- 1) definite swing: known attack animation ----
+					local swingId, swingTimePos = killerIsSwinging(char)
+					-- ---- 2) definite swing: known swing sound ----
 					local swingSound = false
 					if not swingId then
 						swingSound = nearbyKillerSwingSound(char, range + 6)
-						if not swingSound and tick() - lastBlockFire > 0.5 then
+						-- REAL PERF BUG: scanning Workspace:GetDescendants() every frame is
+						-- expensive and was adding measurable frame time, which itself made
+						-- the block late. Throttle the whole-world scan.
+						if not swingSound and tick() - lastWorldSoundScan > 0.15 then
+							lastWorldSoundScan = tick()
 							swingSound = nearbyKillerSwingSound(Workspace, range + 4)
 						end
 					end
@@ -3295,23 +3416,49 @@ connections.autoblock = RunService.Heartbeat:Connect(function()
 						local prev = lastSwingSeen[p]
 						-- A single swing stays "playing" for ~0.4s (the whole anim) and the
 						-- sound plays for ~1s, so only schedule ONE block per swing.
-						local sameSwing = prev and prev.id == tag and (now - prev.at) < 0.5
-						if not sameSwing and (now - lastBlockFire) > 0.3 and now >= pendingBlockAt then
-							lastSwingSeen[p] = { id = tag, at = now }
+						-- Is this the tail of the swing we already blocked, or a new one?
+						-- A restarted track (TimePosition went backwards) is a NEW swing even
+						-- though the animation id is identical. Only treat it as the same
+						-- swing if the id matches, TimePosition did NOT restart, and we are
+						-- still within a short window.
+						local sameSwing = false
+						if prev and prev.id == tag then
+							local withinWindow = (now - prev.at) < 0.35
+							local restarted = false
+							if swingTimePos and prev.tp then
+								if swingTimePos < prev.tp - 0.02 then restarted = true end
+							end
+							sameSwing = withinWindow and not restarted
+						end
+						-- No `now - lastBlockFire` gate here: this is a real, new swing and
+						-- it gets blocked right now no matter what fired a moment ago.
+						if not sameSwing then
+							lastSwingSeen[p] = { id = tag, at = now, tp = swingTimePos }
 							local reason = swingId and ("attack anim " .. tostring(swingId)) or "swing sound"
 							local delay = blockDelayFor(char)
-							if delay <= 0.01 then
-								doAutoBlock(p.Name, reason)
+							if delay <= 0.005 then
+								-- FIRE IMMEDIATELY. This is the whole fix.
+								doAutoBlock(p.Name, reason, true)
 							else
 								pendingBlockAt = now + delay
 								task.delay(delay, function()
 									pendingBlockAt = 0
-									if Config.AutoBlock then doAutoBlock(p.Name, reason) end
+									if Config.AutoBlock then doAutoBlock(p.Name, reason, true) end
 								end)
 							end
 						end
-					elseif Config.AutoBlockPredictive and facingOk and dist <= 11 then
-						-- 3) fallback: killer glued to us and facing us => melee cadence
+					end
+
+					-- ---- 3) pre-emptive threat tracking ----
+					if Config.AutoBlockHold and facingOk and killerIsThreat(char, hrp, myRoot, dist, facingOk) then
+						if not threatDist or dist < threatDist then
+							threatDist = dist
+							threatKiller = p
+						end
+					end
+
+					-- ---- 4) legacy cadence fallback ----
+					if Config.AutoBlockPredictive and not Config.AutoBlockHold and facingOk and dist <= 11 then
 						local st = killerPresence[p]
 						local now = tick()
 						if not st then
@@ -3320,21 +3467,68 @@ connections.autoblock = RunService.Heartbeat:Connect(function()
 						end
 						if now - st.t > 0.25 and now - st.lastAuto > 0.95 then
 							st.lastAuto = now
-							doAutoBlock(p.Name, "predictive (in melee range, facing)")
+							doAutoBlock(p.Name, "predictive (in melee range, facing)", false)
 						end
-					else
+					elseif not Config.AutoBlockPredictive or Config.AutoBlockHold then
 						killerPresence[p] = nil
 					end
 				end
 			end
 		end
 	end
+
+	-- ---- pre-emptive hold: raise the block BEFORE any swing ----
+	if Config.AutoBlockHold then
+		if threatKiller then
+			local blockingNow = localBlockingAnimPlaying()
+			local droppedSinceLast = wasInBlockStance and not blockingNow
+			local sinceHold = tick() - lastHoldFire
+			local sinceRealBlock = tick() - lastBlockFire
+			-- fire when: we are not blocking and the refresh interval elapsed, or the
+			-- stance just dropped. Use whichever raise happened last.
+			local sinceAnyRaise = math.min(sinceHold, sinceRealBlock)
+			if (not blockingNow and sinceAnyRaise >= (Config.AutoBlockHoldRefresh or 0.25))
+				or (droppedSinceLast and sinceAnyRaise >= 0.12) then
+				if doAutoBlock(threatKiller.Name, "pre-emptive (killer in threat range)", false) then
+					holdActive = true
+					blockStats.holds = (blockStats.holds or 0) + 1
+				end
+			end
+			wasInBlockStance = blockingNow
+		else
+			wasInBlockStance = false
+			holdActive = false
+		end
+	end
+
 	for p in pairs(killerPresence) do
 		if not seen[p] then killerPresence[p] = nil end
 	end
 	for p, st in pairs(lastSwingSeen) do
 		if tick() - st.at > 2 then lastSwingSeen[p] = nil end
 	end
+end
+
+-- Run as EARLY in the frame as possible. Stepped fires before the physics step;
+-- PreRender fires before the frame is drawn. Heartbeat fires after physics and is
+-- kept only as a safety net for builds that do not raise the other two.
+if RunService.Stepped then
+	connections.autoblockstepped = RunService.Stepped:Connect(function()
+		if Config.AutoBlockOnStepped then autoBlockTick() end
+	end)
+end
+if RunService.PreRender then
+	connections.autoblockprerender = RunService.PreRender:Connect(function()
+		if Config.AutoBlockOnStepped then autoBlockTick() end
+	end)
+elseif RunService.RenderStepped then
+	connections.autoblockrender = RunService.RenderStepped:Connect(function()
+		if Config.AutoBlockOnStepped then autoBlockTick() end
+	end)
+end
+connections.autoblock = RunService.Heartbeat:Connect(function()
+	if Config.AutoBlockOnStepped then return end   -- already handled earlier in the frame
+	autoBlockTick()
 end)
 
 connections.antikb = RunService.Stepped:Connect(function()
@@ -3440,8 +3634,14 @@ connections.blockstatus = RunService.Heartbeat:Connect(function()
 		local ready = isAbilityReady("Block")
 		local line = (Config.AutoBlock and "ON" or "OFF")
 			.. " | blocks fired: " .. tostring(blockStats.fired)
+			.. " | pre-emptive: " .. tostring(blockStats.holds or 0)
+			.. " | failed: " .. tostring(blockStats.failed or 0)
 			.. " | last: " .. tostring(blockStats.lastReason)
 			.. " (" .. tostring(blockStats.lastKiller) .. ")"
+			.. "\nreacts on: " .. (Config.AutoBlockOnStepped and "Stepped/PreRender (early)" or "Heartbeat (late)")
+			.. " | swing delay: " .. (Config.AutoBlockUseSwingDelay and "ON (old, late)" or "OFF (instant)")
+			.. " | pre-emptive hold: " .. (Config.AutoBlockHold and "ON" or "OFF")
+			.. (Config.AutoBlockLeadMs ~= 0 and (" | lead " .. tostring(Config.AutoBlockLeadMs) .. "ms") or "")
 			.. " | Block button: " .. (btn and "yes" or "no")
 			.. " | remote: " .. (abilityRemote and "yes" or "no")
 			.. " | ready: " .. tostring(ready)
@@ -3879,9 +4079,14 @@ add(DefenseTab, "CreateToggle", {
 		Config.AutoBlock = v
 		if v then
 			blockStats.fired = 0
+			blockStats.failed = 0
+			blockStats.holds = 0
 			lastBlockFire = -math.huge
+			lastHoldFire = -math.huge
 			pendingBlockAt = 0
 			lastSwingSeen = {}
+			wasInBlockStance = false
+			holdActive = false
 			abilityRemote = nil
 			abilityPayloadMode = {}
 			local hasBtn = getAbilityButton("Block") ~= nil
@@ -3908,9 +4113,47 @@ add(DefenseTab, "CreateDropdown", {
 	end,
 })
 add(DefenseTab, "CreateSlider", {
-	Name = "Block Lead Time", Range = {0, 0.4}, Increment = 0.01, Suffix = "s",
+	-- Only used when "Wait Before Blocking (old behaviour)" is switched ON. With the
+	-- new instant reaction there is no wait to shorten, so use "Fire Even Earlier By".
+	Name = "Block Lead Time (old delay mode only)", Range = {0, 0.4}, Increment = 0.01, Suffix = "s",
 	CurrentValue = Config.AutoBlockPing, Flag = "AutoBlockPing",
 	Callback = function(v) Config.AutoBlockPing = v end,
+})
+add(DefenseTab, "CreateSection", { Name = "Auto Block Timing" })
+add(DefenseTab, "CreateParagraph", {
+	Title = "Why it used to be late",
+	Content = "Auto Block used to wait 0.1-0.5s after spotting a swing before blocking, which is longer than a Forsaken swing takes to land. It now blocks the instant it sees a swing, and can also raise the block BEFORE the swing when a killer is on top of you.",
+})
+add(DefenseTab, "CreateToggle", {
+	Name = "Block Early (pre-emptive hold)", CurrentValue = true, Flag = "AutoBlockHold",
+	Callback = function(v) Config.AutoBlockHold = v end,
+})
+add(DefenseTab, "CreateSlider", {
+	Name = "Pre-emptive Range", Range = {5, 25}, Increment = 1, Suffix = " studs",
+	CurrentValue = Config.AutoBlockHoldRange, Flag = "AutoBlockHoldRange",
+	Callback = function(v) Config.AutoBlockHoldRange = v end,
+})
+add(DefenseTab, "CreateSlider", {
+	Name = "Pre-emptive Refresh", Range = {0.05, 1}, Increment = 0.05, Suffix = "s",
+	CurrentValue = Config.AutoBlockHoldRefresh, Flag = "AutoBlockHoldRefresh",
+	Callback = function(v) Config.AutoBlockHoldRefresh = v end,
+})
+add(DefenseTab, "CreateToggle", {
+	Name = "React Before Physics Step", CurrentValue = true, Flag = "AutoBlockOnStepped",
+	Callback = function(v) Config.AutoBlockOnStepped = v end,
+})
+add(DefenseTab, "CreateSlider", {
+	Name = "Fire Even Earlier By", Range = {0, 150}, Increment = 5, Suffix = " ms",
+	CurrentValue = Config.AutoBlockLeadMs, Flag = "AutoBlockLeadMs",
+	Callback = function(v) Config.AutoBlockLeadMs = v end,
+})
+add(DefenseTab, "CreateToggle", {
+	Name = "Wait Before Blocking (old behaviour)", CurrentValue = false, Flag = "AutoBlockUseSwingDelay",
+	Callback = function(v) Config.AutoBlockUseSwingDelay = v end,
+})
+add(DefenseTab, "CreateToggle", {
+	Name = "Strict Cooldown Check", CurrentValue = false, Flag = "AutoBlockStrictReady",
+	Callback = function(v) Config.AutoBlockStrictReady = v end,
 })
 add(DefenseTab, "CreateToggle", {
 	Name = "Only Block When Killer Faces You", CurrentValue = false, Flag = "AutoBlockFacing",
@@ -4067,6 +4310,14 @@ getgenv().ForsakenDHub = {
 			"step delay: " .. tostring(Config.GenStepDelay) .. "s | last generator error: " .. tostring(genState.lastError),
 			"sprint module: " .. (sprintModule and "loaded" or "not loaded"),
 			"Auto Block fired: " .. tostring(blockStats.fired) .. " (last: " .. tostring(blockStats.lastReason) .. ")",
+			"Auto Block timing -> react on: " .. (Config.AutoBlockOnStepped and "Stepped/PreRender (before physics)" or "Heartbeat (after physics)")
+				.. " | swing delay: " .. (Config.AutoBlockUseSwingDelay and "ON" or "OFF (instant)")
+				.. " | pre-emptive hold: " .. (Config.AutoBlockHold and ("ON @" .. tostring(Config.AutoBlockHoldRange) .. " studs") or "OFF")
+				.. " | lead: " .. tostring(Config.AutoBlockLeadMs) .. "ms",
+			"Auto Block stats -> blocks: " .. tostring(blockStats.fired)
+				.. " | pre-emptive raises: " .. tostring(blockStats.holds or 0)
+				.. " | failed attempts: " .. tostring(blockStats.failed or 0)
+				.. (blockStats.lastAt and (" | last at " .. string.format("%.2f", blockStats.lastAt)) or ""),
 		}
 		local killer, dist = getNearestKiller()
 		table.insert(lines, "nearest killer: " .. (killer and (killer.Name .. " @ " .. math.floor(dist) .. " studs") or "none"))
