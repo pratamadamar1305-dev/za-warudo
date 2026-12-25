@@ -1,5 +1,5 @@
 --!native
--- RoChess v14 — unified core · best-at-every-step · all known bugs patched
+-- RoChess v16 — verified game core + bulletproof UI (Rayfield with fallback)
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -7,7 +7,10 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 
 local player = Players.LocalPlayer
-local getfenv_ = getfenv or getfenv(0)
+local getfenv_ = nil
+pcall(function()
+  if typeof(getfenv) == "function" then getfenv_ = getfenv(0) end
+end)
 local request_ = request or (getfenv_ and getfenv_.request) or (getfenv_ and getfenv_.syn and getfenv_.syn.request) or (getfenv_ and getfenv_.http_request)
 
 pcall(function()
@@ -26,18 +29,8 @@ local function loadUrl(url)
 end
 
 local Rayfield = nil
-do
-  local src = loadUrl("https://sirius.menu/rayfield")
-  if src then
-    local ok, m = pcall(loadstring, src)
-    if ok and m then
-      local ok2, r = pcall(m)
-      if ok2 then Rayfield = r end
-    end
-  end
-end
 
--- ===== helpers (declared before first use) =====
+-- ===== helpers =====
 local function enc(s)
   return (tostring(s or ""):gsub("[^%w%-%._~]", function(c)
     return string.format("%%%02X", string.byte(c))
@@ -58,7 +51,10 @@ local function firstToken(s)
 end
 
 local function uciOf(s)
-  return firstToken((tostring(s or "")):gsub("^bestmove%s*", ""))
+  local t = firstToken((tostring(s or "")):gsub("^bestmove%s*", ""))
+  if not t then return nil end
+  if #t == 5 then t = t:sub(1, 4) .. t:sub(5, 5):lower() end
+  return t
 end
 
 local function isUci(m)
@@ -115,7 +111,7 @@ local function postJson(url, obj)
   if not request_ then return nil end
   local ok, res = pcall(request_, {
     Url = url, Method = "POST",
-    Headers = { ["Content-Type"] = "application/json", ["User-Agent"] = "RoChess/14" },
+    Headers = { ["Content-Type"] = "application/json", ["User-Agent"] = "RoChess/16" },
     Body = HttpService:JSONEncode(obj),
   })
   if not ok or type(res) ~= "table" or type(res.Body) ~= "string" then return nil end
@@ -176,21 +172,36 @@ local function bookMove(fen, myColor)
   end
 end
 
+local PIECE_BY_IMG = {
+  ["rbxassetid://108253639129512"] = "K",
+  ["rbxassetid://128494764910602"] = "Q",
+  ["rbxassetid://133288029788689"] = "R",
+  ["rbxassetid://85269847273836"] = "B",
+  ["rbxassetid://111025513068016"] = "N",
+  ["rbxassetid://130108347060797"] = "P",
+  ["rbxassetid://99364349373891"] = "k",
+  ["rbxassetid://87797543393819"] = "q",
+  ["rbxassetid://92908975354335"] = "r",
+  ["rbxassetid://72796651173850"] = "b",
+  ["rbxassetid://104573159846789"] = "n",
+  ["rbxassetid://71167246324478"] = "p",
+}
+
 local Config = { readPiece = nil, imageMap = nil, myColor = nil }
 local cfg = { Autoplay = false, Hints = false, Depth = 15, Think = 3 }
 
-local statusLabel = nil
+local statusSink = nil
 local lastStatus = ""
 local function status(msg)
   msg = tostring(msg)
   if msg == lastStatus then return end
   lastStatus = msg
-  if statusLabel then pcall(function() statusLabel:Set(msg) end) end
+  if statusSink then pcall(statusSink, msg) end
   print("[RoChess] " .. msg)
 end
 
--- ===== shared state (declared before every reader) =====
-local computed, awaitingPly, awaitingSince, sentPick, sentUci
+-- ===== shared state =====
+local computed, awaitingPly, awaitingSince, sentPick, sentUci, sentFen
 local failed, cooldowns, netFails = {}, {}, {}
 local rejectedMoves = {}
 local stallRounds = 0
@@ -209,14 +220,13 @@ local function allProvidersFailed()
 end
 
 -- ===== session path =====
-local APP_PATHS = {
-  { "Chess", "Client", "App" },
-  { "ChessClient", "App" },
-  { "Chess", "App" },
-}
-
 local function getApp()
-  for _, path in ipairs(APP_PATHS) do
+  local paths = {
+    { "ChessClient", "App" },
+    { "Chess", "Client", "App" },
+    { "Chess", "App" },
+  }
+  for _, path in ipairs(paths) do
     local cur = ReplicatedStorage
     for i = 1, #path do
       cur = cur and cur:FindFirstChild(path[i])
@@ -247,12 +257,6 @@ local function myColorOf(session)
 end
 
 local function ourTurnIn(session)
-  local fen = getLiveFen(session)
-  local mc = myColorOf(session)
-  if fen then
-    local turn = fen:match("%s([wb])%s")
-    if turn then return (turn == "w") == (mc == 1) end
-  end
   local ok, r = pcall(function()
     local t = session.isMyTurn
     if type(t) == "function" then return t(session) == true end
@@ -260,16 +264,37 @@ local function ourTurnIn(session)
     return nil
   end)
   if ok and r ~= nil then return r end
+  local fen = getLiveFen(session)
+  local mc = myColorOf(session)
+  if fen then
+    local turn = fen:match("%s([wb])%s")
+    if turn then return (turn == "w") == (mc == 1) end
+  end
   return false
 end
 
--- ===== GUI fallback =====
-local function findSquares()
+-- ===== GUI path =====
+local function findBoard()
+  local roots = {}
   local pg = player:FindFirstChild("PlayerGui")
-  local ui = pg and pg:FindFirstChild("ChessUI")
-  local root = ui and ui:FindFirstChild("Root")
-  local board = root and root:FindFirstChild("Board")
-  return board and board:FindFirstChild("Squares")
+  if pg then roots[#roots + 1] = pg end
+  pcall(function() roots[#roots + 1] = game:GetService("CoreGui") end)
+  roots[#roots + 1] = ReplicatedStorage
+  for _, r in ipairs(roots) do
+    local ui = r:FindFirstChild("ChessUI")
+    if ui then
+      local root = ui:FindFirstChild("Root")
+      local board = root and root:FindFirstChild("Board")
+      if not board then board = ui:FindFirstChild("Board") end
+      if board then return board end
+    end
+  end
+  return nil
+end
+
+local function findSquares()
+  local b = findBoard()
+  return b and b:FindFirstChild("Squares")
 end
 
 local function sqIndex(coord)
@@ -278,39 +303,129 @@ local function sqIndex(coord)
   return f + (r - 1) * 8
 end
 
-local function readPiece(square)
+local function frameOf(boardIdx, orient)
+  if orient == "b" then return 65 - boardIdx end
+  return boardIdx
+end
+
+local function visToBoard(n, orient)
+  if orient == "b" then return 65 - n end
+  return n
+end
+
+local function readPieceFromImg(img)
   if Config.readPiece then
-    local ok, r = pcall(Config.readPiece, square)
-    if ok and r then return r end
+    local ok, r = pcall(Config.readPiece, img)
+    if ok and type(r) == "string" and r ~= "" then return r end
   end
-  if square.GetAttribute then
-    local ok, a = pcall(function() return square:GetAttribute("Piece") end)
-    if ok and type(a) == "string" and a ~= "" then return a end
+  local ok1, byImg = pcall(function() return PIECE_BY_IMG[tostring(img.Image or "")] end)
+  if ok1 and byImg then return byImg end
+  if Config.imageMap then
+    local ok2, v = pcall(function()
+      return Config.imageMap[tostring(img.ImageRectOffset.X) .. "," .. tostring(img.ImageRectOffset.Y)]
+    end)
+    if ok2 and type(v) == "string" and v ~= "" then return v end
   end
-  local sv = square:FindFirstChild("Piece")
-  if sv and sv:IsA("StringValue") and sv.Value ~= "" then return sv.Value end
-  local img = square:FindFirstChildOfClass("ImageLabel")
-  if img then
-    local map = Config.imageMap
-    if map then
-      local ok, v = pcall(function()
-        return map[tostring(img.ImageRectOffset.X) .. "," .. tostring(img.ImageRectOffset.Y)]
-      end)
-      if ok and v then return v end
-    end
-    local letter = tostring(img.Name):match("([prnbqkPRNBQK])")
-    if letter then return letter end
-  end
+  local letter = tostring(img.Name or ""):match("([prnbqkPRNBQK])")
+  if letter then return letter end
   return ""
 end
 
-local function readBoard(squares)
-  local pieces = {}
-  for i = 1, 64 do
-    local sq = squares:FindFirstChild("S" .. i)
-    pieces[i] = sq and readPiece(sq) or ""
+local function scanVisual(board)
+  local out = {}
+  for i = 1, 64 do out[i] = "" end
+  local squares = board:FindFirstChild("Squares")
+  if not squares then return out, false end
+
+  local centers, sqSize = {}, 60
+  for n = 1, 64 do
+    local fr = squares:FindFirstChild("S" .. n)
+    if fr then
+      local ap, as = fr.AbsolutePosition, fr.AbsoluteSize
+      centers[n] = Vector2.new(ap.X + as.X / 2, ap.Y + as.Y / 2)
+      sqSize = math.max(sqSize, as.X)
+    end
   end
-  return pieces
+
+  local found = false
+  local piecesFolder = board:FindFirstChild("Pieces")
+  if piecesFolder then
+    local ok, children = pcall(function() return piecesFolder:GetChildren() end)
+    if ok then
+      for _, p in ipairs(children) do
+        if p:IsA("ImageLabel") and p.Visible then
+          local piece = readPieceFromImg(p)
+          if piece ~= "" then
+            local ap, as = p.AbsolutePosition, p.AbsoluteSize
+            local c = Vector2.new(ap.X + as.X / 2, ap.Y + as.Y / 2)
+            local bestN, bestD = 0, math.huge
+            for n = 1, 64 do
+              if centers[n] then
+                local d = (centers[n] - c).Magnitude
+                if d < bestD then bestD, bestN = d, n end
+              end
+            end
+            if bestN > 0 and bestD < sqSize * 0.75 then
+              out[bestN] = piece
+              found = true
+            end
+          end
+        end
+      end
+    end
+  end
+
+  if not found then
+    for n = 1, 64 do
+      local fr = squares:FindFirstChild("S" .. n)
+      if fr then
+        local piece = ""
+        if fr.GetAttribute then
+          local okA, a = pcall(function() return fr:GetAttribute("Piece") end)
+          if okA and type(a) == "string" and a ~= "" then piece = a end
+        end
+        if piece == "" then
+          local sv = fr:FindFirstChild("Piece")
+          if sv and sv:IsA("StringValue") and sv.Value ~= "" then piece = sv.Value end
+        end
+        if piece == "" then
+          local img = fr:FindFirstChildOfClass("ImageLabel")
+          if img and img.Visible then piece = readPieceFromImg(img) end
+        end
+        if piece ~= "" then
+          out[n] = piece
+          found = true
+        end
+      end
+    end
+  end
+
+  return out, found
+end
+
+local function orientationFromVisual(vmap)
+  for n = 1, 64 do
+    if vmap[n] == "K" then
+      local vn = math.floor((n - 1) / 8)
+      return vn <= 3 and "w" or "b"
+    end
+  end
+  return nil
+end
+
+local function detectOrientation(board, vmap)
+  if vmap then
+    local o = orientationFromVisual(vmap)
+    if o then return o end
+  end
+  local squares = board:FindFirstChild("Squares")
+  local s1 = squares and squares:FindFirstChild("S1")
+  local s64 = squares and squares:FindFirstChild("S64")
+  if s1 and s64 then
+    if s1.AbsolutePosition.Y > s64.AbsolutePosition.Y then return "w" end
+    if s64.AbsolutePosition.Y > s1.AbsolutePosition.Y then return "b" end
+  end
+  return "w"
 end
 
 local function inferEp(pieces)
@@ -464,10 +579,15 @@ local function findPromoBtn(root, promo)
 end
 
 local function clickPlay(mv, fen)
-  local squares = findSquares()
-  if not squares then return false end
-  local sf = squares:FindFirstChild("S" .. sqIndex(mv:sub(1, 2)))
-  local st = squares:FindFirstChild("S" .. sqIndex(mv:sub(3, 4)))
+  local board = findBoard()
+  local squares = board and board:FindFirstChild("Squares")
+  if not board or not squares then return false end
+  local orient = detectOrientation(board, nil)
+  local function frame(coord)
+    return squares:FindFirstChild("S" .. frameOf(sqIndex(coord), orient))
+  end
+  local sf = frame(mv:sub(1, 2))
+  local st = frame(mv:sub(3, 4))
   if not sf or not st then return false end
   tap(centerOf(sf)); task.wait(0.45)
   tap(centerOf(st)); task.wait(0.45)
@@ -484,43 +604,50 @@ local function clickPlay(mv, fen)
   return true
 end
 
-local function detectGuiColor(squares)
-  if Config.myColor then return Config.myColor end
-  local s1 = squares:FindFirstChild("S1")
-  local s64 = squares:FindFirstChild("S64")
-  -- a1 (S1) at bottom of screen = white's view
-  if s1 and s64 and s1.AbsolutePosition.Y > s64.AbsolutePosition.Y then return 1 end
-  return -1
-end
-
 -- ===== hints =====
 local function clearHint()
   for _, f in ipairs(hintFrames) do pcall(function() f:Destroy() end) end
   hintFrames = {}
+  pcall(function()
+    local app = getApp()
+    if app and app.board then app.board:setArrow("urochess", nil) end
+  end)
 end
 
 local function drawHint(mv)
   if not cfg.Hints then clearHint() return end
-  local squares = findSquares()
-  if not squares then return end
+  local board = findBoard()
+  local squares = board and board:FindFirstChild("Squares")
+  if not board or not squares then return end
   clearHint()
-  local function mark(coord, color)
-    local sq = squares:FindFirstChild("S" .. sqIndex(coord))
+
+  local orient = detectOrientation(board, nil)
+  local fromIdx = sqIndex(mv:sub(1, 2))
+  local toIdx = sqIndex(mv:sub(3, 4))
+
+  pcall(function()
+    local app = getApp()
+    if app and app.board then app.board:setArrow("urochess", fromIdx, toIdx) end
+  end)
+
+  local host = squares:FindFirstChild("Highlights") or squares
+  local function mark(boardIdx, color)
+    local sq = squares:FindFirstChild("S" .. frameOf(boardIdx, orient))
     if not sq then return end
     local f = Instance.new("Frame")
     f.Position = UDim2.fromOffset(
-      sq.AbsolutePosition.X - squares.AbsolutePosition.X,
-      sq.AbsolutePosition.Y - squares.AbsolutePosition.Y)
+      sq.AbsolutePosition.X - host.AbsolutePosition.X,
+      sq.AbsolutePosition.Y - host.AbsolutePosition.Y)
     f.Size = UDim2.fromOffset(sq.AbsoluteSize.X, sq.AbsoluteSize.Y)
     f.BackgroundColor3 = color
     f.BackgroundTransparency = 0.45
     f.BorderSizePixel = 0
     f.ZIndex = 50
-    f.Parent = squares
+    f.Parent = host
     hintFrames[#hintFrames + 1] = f
   end
-  mark(mv:sub(1, 2), Color3.fromRGB(255, 165, 0))
-  mark(mv:sub(3, 4), Color3.fromRGB(0, 200, 90))
+  mark(fromIdx, Color3.fromRGB(80, 220, 255))
+  mark(toIdx, Color3.fromRGB(120, 255, 160))
 end
 
 -- ===== failure accounting =====
@@ -568,7 +695,6 @@ local function gather(fen, d, budgetMs, now)
   local myColor = (fen:find(" w ", 1, true) and 1) or -1
   local budgetSec = math.floor(budgetMs / 1000)
 
-  -- 1 · lichess cloud cache (instant, deepest on hit; max 40% of budget)
   if may(0) and hot("lichess") then
     local body = timed(function()
       return getUrl("https://lichess.org/api/cloud-eval?fen=" .. enc(fen) .. "&multiPv=1")
@@ -596,7 +722,6 @@ local function gather(fen, d, budgetMs, now)
     end
   end
 
-  -- 2 · chessdb PV (fast, deep in openings; max 50% of budget)
   if may(200) and hot("cdb") then
     local body = timed(function()
       return getUrl("https://chessdb.cn/cdb.php?action=querypv&board=" .. enc(fen) .. "&json=1")
@@ -621,7 +746,6 @@ local function gather(fen, d, budgetMs, now)
     end
   end
 
-  -- 3 · SF19 (aws) — thinking capped to the time actually left
   if may(1400) and hot("aws") then
     local mtt = math.clamp(math.floor(left() - 700), 700, 3500)
     local body = timed(function()
@@ -653,7 +777,6 @@ local function gather(fen, d, budgetMs, now)
     end
   end
 
-  -- 4 · chess-api SF19 — depth = min(budget-allowed, Depth setting)
   if may(900) and hot("chessapi") then
     local dcap = math.max(1, math.min(math.min(16, 11 + budgetSec), d))
     local body = timed(function()
@@ -686,11 +809,10 @@ local function gather(fen, d, budgetMs, now)
     end
   end
 
-  -- 5 · stockfish.online v2 (depth capped by Depth setting, max 15)
   if may(1200) and hot("v2") then
     local vd = math.clamp(d, 1, 15)
     local body = timed(function()
-      return getUrl("https://stockfish.online/api/v2.php?fen=" .. enc(fen) .. "&depth=" .. vd)
+      return getUrl("https://stockfish.online/api/s/v2.php?fen=" .. enc(fen) .. "&depth=" .. vd)
     end, share(99999))
     if not body then
       netFail("v2", now)
@@ -699,7 +821,7 @@ local function gather(fen, d, budgetMs, now)
       local mv, ev, pv2, mate = nil, nil, "", nil
       if type(j) == "table" and j.success then
         mv = uciOf(j.bestmove)
-        ev = toPawns(j.evaluation)
+        ev = tonumber(j.evaluation)
         mate = j.mate
         pv2 = trimPv(j.continuation or "", 8)
       end
@@ -746,10 +868,12 @@ end
 local function sendSessionMove(uci, fen)
   local app, session = getApp()
   if not app or not session then computed = nil return end
+  local fromIdx = sqIndex(uci:sub(1, 2))
+  local toIdx = sqIndex(uci:sub(3, 4))
   local promoId = ({ q = 5, r = 4, b = 3, n = 2 })[uci:sub(5, 5)] or 0
   local before = #(session.ucis or {})
   local ok = pcall(function()
-    app.onBoardMove(uci:sub(1, 2), uci:sub(3, 4), promoId, false)
+    app.onBoardMove(fromIdx, toIdx, promoId, false)
   end)
   if not ok then
     computed = nil
@@ -761,6 +885,7 @@ local function sendSessionMove(uci, fen)
   awaitingPly = before + 1
   awaitingSince = os.clock()
   sentUci = uci
+  sentFen = fen
   status("Sent " .. uci)
 end
 
@@ -832,26 +957,42 @@ local function sessionTick()
   if not app or not session then return end
 
   if awaitingPly then
-    local ok, ucis = pcall(function() return session.ucis or {} end)
-    ucis = ok and ucis or {}
+    local ok, ucis = pcall(function()
+      local v = session.ucis
+      if type(v) == "function" then v = v(session) end
+      return v
+    end)
+    ucis = (ok and type(ucis) == "table") and ucis or {}
     if #ucis >= awaitingPly then
-      awaitingPly, awaitingSince, sentUci = nil, nil, nil
+      awaitingPly, awaitingSince, sentUci, sentFen = nil, nil, nil, nil
       status("Confirmed · ply " .. #ucis)
     elseif awaitingSince and os.clock() - awaitingSince > 8 then
-      awaitingPly, awaitingSince = nil, nil
-      computed = nil
-      if sentUci then rejectedMoves[sentUci] = true end
-      if sentPick then
-        failed[sentPick] = true
-        cooldowns[sentPick] = os.clock() * 1000 + 30000
+      local nowFen = getLiveFen(session)
+      if nowFen and sentFen and nowFen ~= sentFen then
+        awaitingPly, awaitingSince, sentUci, sentFen = nil, nil, nil, nil
+        status("Applied (position advanced)")
+      else
+        awaitingPly, awaitingSince = nil, nil
+        computed = nil
+        if sentUci then rejectedMoves[sentUci] = true end
+        if sentPick then
+          failed[sentPick] = true
+          cooldowns[sentPick] = os.clock() * 1000 + 30000
+        end
+        sentUci, sentFen = nil, nil
+        status("Game ignored move · trying next")
       end
-      sentUci = nil
-      status("Game ignored move · trying next")
     else
       status("Waiting for game…")
     end
     return
   end
+
+  if session.over then
+    if computed ~= nil then status("Game over") end
+    return
+  end
+  if session.kind == "idle" then return end
 
   if not ourTurnIn(session) then return end
   local fen = getLiveFen(session)
@@ -861,6 +1002,12 @@ local function sessionTick()
   if cfg.Autoplay and computed ~= fen then
     local bm = bookMove(fen, mc)
     if bm and rejectedMoves[bm] then bm = nil end
+    if bm and type(session.findMove) == "function" then
+      local okL, legal = pcall(function()
+        return session:findMove(sqIndex(bm:sub(1, 2)), sqIndex(bm:sub(3, 4)), 0)
+      end)
+      if not okL or not legal then bm = nil end
+    end
     if bm then
       computed = fen
       sentPick = "book"
@@ -873,7 +1020,9 @@ local function sessionTick()
 end
 
 local function guiTick()
-  local squares = findSquares()
+  local board = findBoard()
+  if not board then return end
+  local squares = board:FindFirstChild("Squares")
   if not squares then return end
   local st = guiState()
 
@@ -891,8 +1040,18 @@ local function guiTick()
     return
   end
 
-  local pieces = readBoard(squares)
-  local myColor = detectGuiColor(squares)
+  local vmap, anyPiece = scanVisual(board)
+  if not anyPiece then return end
+  local orient = detectOrientation(board, vmap)
+
+  local pieces = {}
+  for i = 1, 64 do pieces[i] = "" end
+  for n = 1, 64 do
+    local p = vmap[n]
+    if p ~= "" then pieces[visToBoard(n, orient)] = p end
+  end
+
+  local myColor = Config.myColor or (orient == "w" and 1 or -1)
   local ep = inferEp(pieces)
   local fen = boardToFen(pieces, ep, myColor == 1 and "w" or "b")
   prevPieces = pieces
@@ -916,7 +1075,7 @@ end
 
 -- ===== loop =====
 local function wipe()
-  computed, awaitingPly, awaitingSince, sentPick, sentUci = nil, nil, nil, nil, nil
+  computed, awaitingPly, awaitingSince, sentPick, sentUci, sentFen = nil, nil, nil, nil, nil, nil
   pool, poolKey, lastFen, prevPieces = nil, nil, nil, nil
   failed, cooldowns, netFails = {}, {}, {}
   rejectedMoves = {}
@@ -945,113 +1104,391 @@ end
 
 task.spawn(function()
   while alive do
-    local ok, err = pcall(tick)
+    local ok, err = xpcall(tick, function(e)
+      return (debug and debug.traceback and debug.traceback(tostring(e), 2)) or tostring(e)
+    end)
     if not ok then status("Error: " .. tostring(err)) end
     task.wait(0.35)
   end
 end)
 
 -- ===== UI =====
+local togAutoplay, togHints = nil, nil
+local builtRayfield = false
+local fallbackGui = nil
+local fbAuto, fbHints, fbThink, fbDepth = nil, nil, nil, nil
+
+local function refreshUiWidgets()
+  if fbAuto then
+    fbAuto.Text = "Autoplay: " .. (cfg.Autoplay and "ON" or "OFF")
+    fbAuto.BackgroundColor3 = cfg.Autoplay and Color3.fromRGB(38, 120, 72) or Color3.fromRGB(48, 48, 58)
+  end
+  if fbHints then
+    fbHints.Text = "Hints: " .. (cfg.Hints and "ON" or "OFF")
+    fbHints.BackgroundColor3 = cfg.Hints and Color3.fromRGB(38, 120, 72) or Color3.fromRGB(48, 48, 58)
+  end
+  if fbThink then fbThink.Text = cfg.Think .. "s" end
+  if fbDepth then fbDepth.Text = tostring(cfg.Depth) end
+end
+
 local function setAutoplay(v)
   cfg.Autoplay = v
   computed, awaitingPly, sentPick, guiPending = nil, nil, nil, nil
+  refreshUiWidgets()
   status(v and "Autoplay ON" or "Autoplay OFF")
 end
 
 local function setHints(v)
   cfg.Hints = v
   if v then computed = nil else clearHint() end
+  refreshUiWidgets()
   status(v and "Hints ON (drawing by itself)" or "Hints OFF")
 end
 
-local togAutoplay, togHints = nil, nil
-local okUI, errUI = pcall(function()
-  if not Rayfield then error("Rayfield not loaded") end
-  local function try(fn, label)
-    local ok, r = pcall(fn)
-    if not ok then warn("[RoChess] UI " .. label .. ": " .. tostring(r)) end
-    if ok then return r end
-    return nil
+local function setThink(v)
+  cfg.Think = math.clamp(math.floor(v + 0.5), 1, 4)
+  pool, poolKey = nil, nil
+  refreshUiWidgets()
+  status("Think: " .. cfg.Think .. "s")
+end
+
+local function setDepth(v)
+  cfg.Depth = math.floor(v)
+  pool, poolKey = nil, nil
+  refreshUiWidgets()
+  status("Depth: " .. cfg.Depth)
+end
+
+local function loadRayfieldLib()
+  local urls = {
+    "https://sirius.menu/rayfield",
+    "https://raw.githubusercontent.com/sirius-menu/rayfield/refs/heads/main/source.lua",
+  }
+  for _, url in ipairs(urls) do
+    for _ = 1, 2 do
+      local src = loadUrl(url)
+      if src and #src > 100 then
+        local ok, m = pcall(loadstring, src)
+        if ok and type(m) == "function" then
+          local ok2, r = pcall(m)
+          if ok2 and type(r) == "table" and type(r.CreateWindow) == "function" then
+            return r
+          end
+        end
+      end
+      task.wait(0.3)
+    end
+  end
+  return nil
+end
+
+local function uiShowsTitle()
+  local hosts = {}
+  if typeof(gethui) == "function" then
+    pcall(function()
+      local h = gethui()
+      if h then hosts[#hosts + 1] = h end
+    end)
+  end
+  pcall(function() hosts[#hosts + 1] = game:GetService("CoreGui") end)
+  local pg = player:FindFirstChild("PlayerGui")
+  if pg then hosts[#hosts + 1] = pg end
+  for _, h in ipairs(hosts) do
+    local ok, found = pcall(function()
+      for _, d in ipairs(h:GetDescendants()) do
+        if d:IsA("TextLabel") and shown(d) and tostring(d.Text or ""):find("RoChess", 1, true) then
+          return true
+        end
+      end
+      return false
+    end)
+    if ok and found then return true end
+  end
+  return false
+end
+
+local function buildFallbackUI()
+  if fallbackGui then return end
+
+  local sg = Instance.new("ScreenGui")
+  sg.Name = "RoChessUI"
+  sg.ResetOnSpawn = false
+  sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+  local parented = false
+  if typeof(gethui) == "function" then
+    pcall(function()
+      sg.Parent = gethui()
+      parented = sg.Parent ~= nil
+    end)
+  end
+  if not parented then
+    pcall(function()
+      sg.Parent = game:GetService("CoreGui")
+      parented = sg.Parent ~= nil
+    end)
+  end
+  if not parented then
+    local pg = player:FindFirstChild("PlayerGui")
+    if pg then
+      sg.Parent = pg
+      parented = true
+    end
+  end
+  if not parented then
+    warn("[RoChess] fallback UI could not be parented")
+    return
+  end
+  fallbackGui = sg
+
+  local panel = Instance.new("Frame")
+  panel.Size = UDim2.fromOffset(250, 350)
+  panel.Position = UDim2.new(0, 14, 0.5, -175)
+  panel.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+  panel.BorderSizePixel = 0
+  panel.Parent = sg
+  local pc = Instance.new("UICorner")
+  pc.CornerRadius = UDim.new(0, 10)
+  pc.Parent = panel
+
+  local title = Instance.new("TextLabel")
+  title.Size = UDim2.new(1, -20, 0, 24)
+  title.Position = UDim2.fromOffset(10, 8)
+  title.BackgroundTransparency = 1
+  title.Font = Enum.Font.GothamBold
+  title.TextSize = 16
+  title.TextColor3 = Color3.fromRGB(240, 240, 245)
+  title.TextXAlignment = Enum.TextXAlignment.Left
+  title.Text = "RoChess v16"
+  title.Parent = panel
+
+  local statusLbl = Instance.new("TextLabel")
+  statusLbl.Size = UDim2.new(1, -20, 0, 46)
+  statusLbl.Position = UDim2.fromOffset(10, 34)
+  statusLbl.BackgroundTransparency = 1
+  statusLbl.Font = Enum.Font.Gotham
+  statusLbl.TextSize = 12
+  statusLbl.TextColor3 = Color3.fromRGB(170, 175, 190)
+  statusLbl.TextWrapped = true
+  statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+  statusLbl.TextYAlignment = Enum.TextYAlignment.Top
+  statusLbl.Text = "Ready"
+  statusLbl.Parent = panel
+  statusSink = function(m) statusLbl.Text = m end
+
+  local function btn(text, y, cb)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -20, 0, 30)
+    b.Position = UDim2.fromOffset(10, y)
+    b.BackgroundColor3 = Color3.fromRGB(48, 48, 58)
+    b.Font = Enum.Font.GothamMedium
+    b.TextSize = 14
+    b.TextColor3 = Color3.fromRGB(235, 235, 240)
+    b.Text = text
+    b.AutoButtonColor = true
+    b.Parent = panel
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 6)
+    c.Parent = b
+    b.MouseButton1Click:Connect(function() pcall(cb) end)
+    return b
   end
 
-  local Window = Rayfield:CreateWindow({
-    Name = "RoChess Engine v14",
-    LoadingTitle = "RoChess",
-    LoadingSubtitle = "unified · best-at-every-step",
-    ConfigurationSaving = { Enabled = false },
-    KeySystem = false,
-  })
+  local function stepper(y, get, setv)
+    local minus = Instance.new("TextButton")
+    minus.Size = UDim2.fromOffset(34, 30)
+    minus.Position = UDim2.fromOffset(10, y)
+    minus.BackgroundColor3 = Color3.fromRGB(48, 48, 58)
+    minus.Font = Enum.Font.GothamBold
+    minus.TextSize = 18
+    minus.TextColor3 = Color3.fromRGB(235, 235, 240)
+    minus.Text = "-"
+    minus.Parent = panel
+    local c1 = Instance.new("UICorner"); c1.CornerRadius = UDim.new(0, 6); c1.Parent = minus
 
-  local EngineTab = try(function() return Window:CreateTab("Engine", 4483362458) end, "tab")
-  if not EngineTab then error("engine tab failed") end
+    local value = Instance.new("TextLabel")
+    value.Size = UDim2.new(1, -110, 0, 30)
+    value.Position = UDim2.fromOffset(50, y)
+    value.BackgroundTransparency = 1
+    value.Font = Enum.Font.GothamMedium
+    value.TextSize = 14
+    value.TextColor3 = Color3.fromRGB(240, 240, 245)
+    value.Text = get()
+    value.Parent = panel
 
-  statusLabel = try(function() return EngineTab:AddLabel("Ready") end, "status")
-  if not statusLabel then
-    statusLabel = try(function() return EngineTab:AddParagraph("Ready", "") end, "status2")
+    local plus = Instance.new("TextButton")
+    plus.Size = UDim2.fromOffset(34, 30)
+    plus.Position = UDim2.new(1, -44, 0, y)
+    plus.BackgroundColor3 = Color3.fromRGB(48, 48, 58)
+    plus.Font = Enum.Font.GothamBold
+    plus.TextSize = 18
+    plus.TextColor3 = Color3.fromRGB(235, 235, 240)
+    plus.Text = "+"
+    plus.Parent = panel
+    local c2 = Instance.new("UICorner"); c2.CornerRadius = UDim.new(0, 6); c2.Parent = plus
+
+    minus.MouseButton1Click:Connect(function() pcall(setv, false) end)
+    plus.MouseButton1Click:Connect(function() pcall(setv, true) end)
+    return value
   end
 
-  togAutoplay = try(function()
-    return EngineTab:AddToggle({
+  fbAuto = btn("Autoplay: OFF", 86, function() setAutoplay(not cfg.Autoplay) end)
+  fbHints = btn("Hints: OFF", 122, function() setHints(not cfg.Hints) end)
+
+  fbThink = stepper(158,
+    function() return cfg.Think .. "s" end,
+    function(up)
+      if up then setThink(cfg.Think >= 4 and 1 or cfg.Think + 1)
+      else setThink(cfg.Think <= 1 and 4 or cfg.Think - 1) end
+    end)
+
+  fbDepth = stepper(194,
+    function() return tostring(cfg.Depth) end,
+    function(up)
+      if up then setDepth(cfg.Depth >= 15 and 1 or cfg.Depth + 1)
+      else setDepth(cfg.Depth <= 1 and 15 or cfg.Depth - 1) end
+    end)
+
+  btn("Hint Now", 230, function()
+    computed = nil
+    status("Re-analyzing…")
+  end)
+  btn("Rescan", 266, function()
+    local f = lastFen
+    wipe()
+    clearHint()
+    status("Rescanned" .. (f and ("\n" .. fenToText(f)) or ""))
+  end)
+  btn("Unload", 302, function()
+    alive = false
+    clearHint()
+    pcall(function() if fallbackGui then fallbackGui:Destroy() end end)
+    fallbackGui = nil
+    pcall(function() if Rayfield then Rayfield:Destroy() end end)
+  end)
+
+  local dragging, dragStart, startPos
+  panel.InputBegan:Connect(function(input)
+    local t = input.UserInputType
+    if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+      dragging = true
+      dragStart = input.Position
+      startPos = panel.Position
+    end
+  end)
+  UserInputService.InputChanged:Connect(function(input)
+    if not dragging or not panel.Parent then return end
+    local t = input.UserInputType
+    if t == Enum.UserInputType.MouseMovement or t == Enum.UserInputType.Touch then
+      local delta = input.Position - dragStart
+      panel.Position = UDim2.new(
+        startPos.X.Scale, startPos.X.Offset + delta.X,
+        startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+  end)
+  UserInputService.InputEnded:Connect(function(input)
+    local t = input.UserInputType
+    if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+      dragging = false
+    end
+  end)
+
+  refreshUiWidgets()
+end
+
+local function buildRayfieldUI()
+  local elements = 0
+  local okUI, err = pcall(function()
+    local Window = Rayfield:CreateWindow({
+      Name = "RoChess Engine v16",
+      LoadingTitle = "RoChess",
+      LoadingSubtitle = "unified · verified · best-at-every-step",
+      ConfigurationSaving = { Enabled = false },
+      KeySystem = false,
+    })
+    local tab = Window:CreateTab("Engine", 4483362458)
+    if not tab then error("no tab") end
+
+    -- current API = Create*, older builds = Add* — try both
+    local function mk(base, props)
+      local ok, r = pcall(function() return tab["Create" .. base](tab, props) end)
+      if not ok or r == nil then
+        ok, r = pcall(function() return tab["Add" .. base](tab, props) end)
+      end
+      if ok and r ~= nil then
+        elements = elements + 1
+        return r
+      end
+      warn("[RoChess] element " .. base .. " failed")
+      return nil
+    end
+
+    local statusEl, statusKind
+    local chains = {
+      { fn = function() return tab:CreateLabel("Ready") end, kind = "label" },
+      { fn = function() return tab:AddLabel("Ready") end, kind = "label" },
+      { fn = function() return tab:CreateParagraph({ Title = "Status", Content = "Ready" }) end, kind = "para" },
+      { fn = function() return tab:AddParagraph({ Title = "Status", Content = "Ready" }) end, kind = "para" },
+      { fn = function() return tab:AddParagraph("Status", "Ready") end, kind = "para2" },
+    }
+    for _, entry in ipairs(chains) do
+      local ok, r = pcall(entry.fn)
+      if ok and type(r) == "table" then
+        statusEl, statusKind = r, entry.kind
+        elements = elements + 1
+        break
+      end
+    end
+    if statusEl then
+      if statusKind == "label" then
+        statusSink = function(m) statusEl:Set(m) end
+      elseif statusKind == "para" then
+        statusSink = function(m) statusEl:Set({ Title = "Status", Content = m }) end
+      else
+        statusSink = function(m)
+          pcall(function() statusEl:Set({ Title = "Status", Content = m }) end)
+          pcall(function() statusEl:Set("Status", m) end)
+        end
+      end
+    end
+
+    togAutoplay = mk("Toggle", {
       Name = "Autoplay",
       CurrentValue = cfg.Autoplay,
       Flag = "Autoplay",
       Callback = function(v) setAutoplay(v) end,
     })
-  end, "autoplay")
-
-  togHints = try(function()
-    return EngineTab:AddToggle({
+    togHints = mk("Toggle", {
       Name = "Hints (auto-draw)",
       CurrentValue = cfg.Hints,
       Flag = "Hints",
       Callback = function(v) setHints(v) end,
     })
-  end, "hints")
-
-  try(function()
-    EngineTab:AddSlider({
+    mk("Slider", {
       Name = "Think (s)",
       Range = { 1, 4 },
       Increment = 1,
       Suffix = "s",
       CurrentValue = cfg.Think,
       Flag = "Think",
-      Callback = function(v)
-        cfg.Think = math.clamp(math.floor(v + 0.5), 1, 4)
-        pool, poolKey = nil, nil
-        status("Think: " .. cfg.Think .. "s")
-      end,
+      Callback = function(v) setThink(v) end,
     })
-  end, "think slider")
-
-  try(function()
-    EngineTab:AddSlider({
+    mk("Slider", {
       Name = "Depth",
       Range = { 1, 15 },
       Increment = 1,
       Suffix = "d",
       CurrentValue = cfg.Depth,
       Flag = "Depth",
-      Callback = function(v)
-        cfg.Depth = math.floor(v)
-        pool, poolKey = nil, nil
-        status("Depth: " .. cfg.Depth)
-      end,
+      Callback = function(v) setDepth(v) end,
     })
-  end, "depth slider")
-
-  try(function()
-    EngineTab:AddButton({
+    mk("Button", {
       Name = "Hint Now",
       Callback = function()
         computed = nil
         status("Re-analyzing…")
       end,
     })
-  end, "hint button")
-
-  try(function()
-    EngineTab:AddButton({
+    mk("Button", {
       Name = "Rescan",
       Callback = function()
         local f = lastFen
@@ -1060,38 +1497,78 @@ local okUI, errUI = pcall(function()
         status("Rescanned" .. (f and ("\n" .. fenToText(f)) or ""))
       end,
     })
-  end, "rescan button")
-
-  try(function()
-    EngineTab:AddButton({
+    mk("Button", {
       Name = "Unload",
       Callback = function()
         alive = false
         clearHint()
+        pcall(function() if fallbackGui then fallbackGui:Destroy() end end)
+        fallbackGui = nil
         pcall(function() Rayfield:Destroy() end)
       end,
     })
-  end, "unload button")
 
-  local SettingsTab = try(function() return Window:CreateTab("Settings", 4483362458) end, "settings tab")
-  if SettingsTab then
-    try(function() SettingsTab:AddLabel("Hooks: api.hooks.readPiece / imageMap") end, "hooks label")
-    try(function()
-      SettingsTab:AddInput({
-        Name = "My color (1 white / -1 black)",
-        Placeholder = "auto-detect",
-        Callback = function(v)
-          local n = tonumber(v)
-          if n == 1 or n == -1 then
-            Config.myColor = n
-            status("Color forced: " .. n)
-          end
-        end,
-      })
-    end, "color input")
+    local settingsTab = Window:CreateTab("Settings", 4483362458)
+    if settingsTab then
+      pcall(function() settingsTab:CreateLabel("Hooks: api.hooks.readPiece / imageMap") end)
+      local okI, inp = pcall(function()
+        return settingsTab:CreateInput({
+          Name = "My color (1 white / -1 black)",
+          CurrentValue = "",
+          PlaceholderText = "auto-detect",
+          RemoveTextAfterFocusLost = false,
+          Flag = "MyColor",
+          Callback = function(t)
+            local n = tonumber(t)
+            if n == 1 or n == -1 then
+              Config.myColor = n
+              status("Color forced: " .. n)
+            end
+          end,
+        })
+      end)
+      if okI and inp then elements = elements + 1 end
+    end
+
+    if elements < 5 or not togAutoplay or not togHints then
+      error("incomplete UI (" .. elements .. " elements)")
+    end
+    builtRayfield = true
+  end)
+
+  if not okUI then
+    warn("[RoChess] Rayfield build: " .. tostring(err))
+    pcall(function() Rayfield:Destroy() end)
+    statusSink = nil
+    togAutoplay, togHints = nil, nil
+    builtRayfield = false
   end
-end)
-if not okUI then warn("[RoChess] UI: " .. tostring(errUI)) end
+end
+
+status("Loading UI…")
+Rayfield = loadRayfieldLib()
+if Rayfield then
+  buildRayfieldUI()
+else
+  warn("[RoChess] Rayfield failed to load after retries")
+end
+
+if builtRayfield then
+  print("[RoChess] UI: Rayfield")
+  task.delay(3.5, function()
+    if alive and builtRayfield and not fallbackGui and not uiShowsTitle() then
+      pcall(function() Rayfield:Destroy() end)
+      builtRayfield = false
+      statusSink = nil
+      togAutoplay, togHints = nil, nil
+      buildFallbackUI()
+      print("[RoChess] UI: fallback (Rayfield window not visible)")
+    end
+  end)
+else
+  buildFallbackUI()
+  print("[RoChess] UI: fallback (" .. (Rayfield and "build failed" or "load failed") .. ")")
+end
 
 UserInputService.InputBegan:Connect(function(input, gpe)
   if gpe then return end
@@ -1115,6 +1592,8 @@ local api = {
   unload = function()
     alive = false
     clearHint()
+    pcall(function() if fallbackGui then fallbackGui:Destroy() end end)
+    fallbackGui = nil
     if Rayfield then pcall(function() Rayfield:Destroy() end) end
   end,
 }
