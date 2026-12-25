@@ -1,1288 +1,1123 @@
-if not shared then return warn("No shared, no script.") end
-if shared.Rochess then shared.Rochess.stop() end
-if getgenv().Rochess then getgenv().Rochess.stop() end
+--!native
+-- RoChess v14 — unified core · best-at-every-step · all known bugs patched
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualInputManager = game:GetService("VirtualInputManager")
 
-local players = game:GetService("Players")
-local rs = game:GetService("ReplicatedStorage")
-local uis = game:GetService("UserInputService")
-local vim = game:GetService("VirtualInputManager")
-local http = game:GetService("HttpService")
-local player = players.LocalPlayer
-local playerGui = player:WaitForChild("PlayerGui")
+local player = Players.LocalPlayer
+local getfenv_ = getfenv or getfenv(0)
+local request_ = request or (getfenv_ and getfenv_.request) or (getfenv_ and getfenv_.syn and getfenv_.syn.request) or (getfenv_ and getfenv_.http_request)
 
-local CHAR_TO_PIECE, PIECE_TO_CHAR = {}, {}
-local GLYPH_TO_PIECE = {
-	["♙"]="wP",["♘"]="wN",["♗"]="wB",["♖"]="wR",["♕"]="wQ",["♔"]="wK",
-	["♟"]="bP",["♞"]="bN",["♝"]="bB",["♜"]="bR",["♛"]="bQ",["♚"]="bK",
-}
-local LETTER_TO_TYPE = { P=1, N=2, B=3, R=4, Q=5, K=6 }
-local SINGLE_LETTER_TYPES = { p=1, n=2, b=3, r=4, q=5, k=6 }
-local TYPE_TOKENS = { {"pawn",1}, {"knight",2}, {"bishop",3}, {"rook",4}, {"queen",5}, {"king",6} }
-local PROMO_CHAR = { [2]="N", [3]="B", [4]="R", [5]="Q" }
+pcall(function()
+  local old = getgenv().Rochess
+  if old and old.unload then old.unload() end
+end)
+
+local function loadUrl(url)
+  local ok, src = pcall(function() return game:HttpGet(url, true) end)
+  if ok and type(src) == "string" and src ~= "" then return src end
+  if request_ then
+    local ok2, res = pcall(request_, { Url = url, Method = "GET" })
+    if ok2 and type(res) == "table" and type(res.Body) == "string" and res.Body ~= "" then return res.Body end
+  end
+  return nil
+end
+
+local Rayfield = nil
 do
-	local m = { ["P"]=1,["N"]=2,["B"]=3,["R"]=4,["Q"]=5,["K"]=6,["p"]=7,["n"]=8,["b"]=9,["r"]=10,["q"]=11,["k"]=12,["."]=0 }
-	for c, code in pairs(m) do CHAR_TO_PIECE[c] = code; PIECE_TO_CHAR[code] = c end
+  local src = loadUrl("https://sirius.menu/rayfield")
+  if src then
+    local ok, m = pcall(loadstring, src)
+    if ok and m then
+      local ok2, r = pcall(m)
+      if ok2 then Rayfield = r end
+    end
+  end
 end
 
-local Config = {
-	stockfishDepth = 15,
-	autoplay = false,
-	hints = true,
-	toggleKey = Enum.KeyCode.F4,
-	hintKey = Enum.KeyCode.F5,
-	promote = "Q",
-	myColor = "auto",
-	moveDelay = 0.3,
-	readPiece = nil,
-	imageMap = nil,
+-- ===== helpers (declared before first use) =====
+local function enc(s)
+  return (tostring(s or ""):gsub("[^%w%-%._~]", function(c)
+    return string.format("%%%02X", string.byte(c))
+  end))
+end
+
+local function decodeJson(s)
+  if type(s) ~= "string" or s == "" then return nil end
+  local ok, v = pcall(function() return HttpService:JSONDecode(s) end)
+  if ok then return v end
+  return nil
+end
+
+local function firstToken(s)
+  local t = tostring(s or ""):match("%S+")
+  if not t or t == "0000" or t == "(none)" or t == "none" then return nil end
+  return t
+end
+
+local function uciOf(s)
+  return firstToken((tostring(s or "")):gsub("^bestmove%s*", ""))
+end
+
+local function isUci(m)
+  return type(m) == "string" and m:match("^[a-h][1-8][a-h][1-8][qrbn]?$") ~= nil
+end
+
+local function trimPv(s, n)
+  local out = {}
+  for t in tostring(s or ""):gmatch("%S+") do
+    out[#out + 1] = t
+    if #out >= n then break end
+  end
+  return table.concat(out, " ")
+end
+
+local function pvText(v, n)
+  if type(v) == "table" then return trimPv(table.concat(v, " "), n) end
+  if type(v) == "string" then return trimPv(v, n) end
+  return ""
+end
+
+local function toPawns(v)
+  local n = tonumber(v)
+  if not n then return nil end
+  if n == math.floor(n) then return n / 100 end
+  return n
+end
+
+local function fmtEval(v, mate, flip)
+  if mate ~= nil and mate ~= "" then
+    local a = tonumber(mate) or 0
+    if flip then a = -a end
+    return (a > 0 and "+" or "-") .. "#" .. math.abs(a)
+  end
+  if v == nil then return "?" end
+  if flip then v = -v end
+  return string.format("%+.2f", v)
+end
+
+local function timed(fn, sec)
+  local box = { done = false }
+  task.spawn(function()
+    local ok, v = pcall(fn)
+    box.v = ok and v or nil
+    box.done = true
+  end)
+  local t0 = os.clock()
+  while not box.done and os.clock() - t0 < sec do task.wait(0.03) end
+  if not box.done then return nil end
+  return box.v
+end
+
+local function postJson(url, obj)
+  if not request_ then return nil end
+  local ok, res = pcall(request_, {
+    Url = url, Method = "POST",
+    Headers = { ["Content-Type"] = "application/json", ["User-Agent"] = "RoChess/14" },
+    Body = HttpService:JSONEncode(obj),
+  })
+  if not ok or type(res) ~= "table" or type(res.Body) ~= "string" then return nil end
+  local code = tonumber(res.StatusCode)
+  if code ~= nil and code ~= 200 then return nil end
+  return res.Body
+end
+
+local function getUrl(url)
+  if not request_ then return nil end
+  local ok, res = pcall(request_, { Url = url, Method = "GET" })
+  if not ok or type(res) ~= "table" or type(res.Body) ~= "string" then return nil end
+  return res.Body
+end
+
+local function split(s)
+  local p = {}
+  for w in tostring(s or ""):gmatch("%S+") do p[#p + 1] = w end
+  return p
+end
+
+local function boardMap(layout)
+  local m, rank, file = {}, 8, 1
+  for i = 1, #layout do
+    local c = layout:sub(i, i)
+    if c == "/" then rank, file = rank - 1, 1
+    elseif c:match("%d") then file = file + tonumber(c)
+    else m[string.char(96 + file) .. rank] = c; file = file + 1 end
+  end
+  return m
+end
+
+local function bookMove(fen, myColor)
+  local p = split(fen)
+  if #p < 6 then return nil end
+  local full = tonumber(p[6]) or 1
+  if full > 4 then return nil end
+  local m = boardMap(p[1])
+  if myColor == 1 then
+    if full == 1 and m["e2"] == "P" and m["e4"] == nil then return "d2d4" end
+    if full >= 2 and m["e7"] == "p" and m["g1"] == "N" then
+      if m["d5"] == "p" and m["c2"] == "P" then return "c2c4" end
+      return "g1f3"
+    end
+    return nil
+  else
+    if full == 1 then
+      if m["d7"] == "p" and m["d4"] == "P" then return "d7d5" end
+      if m["e7"] == "p" and m["e4"] == nil then return "e7e6" end
+      return nil
+    end
+    if full == 2 then
+      if m["d5"] == "p" and m["c4"] == "P" then return "d5c4" end
+      if m["c7"] == "p" and m["c5"] == nil then return "c7c6" end
+      return nil
+    end
+    return nil
+  end
+end
+
+local Config = { readPiece = nil, imageMap = nil, myColor = nil }
+local cfg = { Autoplay = false, Hints = false, Depth = 15, Think = 3 }
+
+local statusLabel = nil
+local lastStatus = ""
+local function status(msg)
+  msg = tostring(msg)
+  if msg == lastStatus then return end
+  lastStatus = msg
+  if statusLabel then pcall(function() statusLabel:Set(msg) end) end
+  print("[RoChess] " .. msg)
+end
+
+-- ===== shared state (declared before every reader) =====
+local computed, awaitingPly, awaitingSince, sentPick, sentUci
+local failed, cooldowns, netFails = {}, {}, {}
+local rejectedMoves = {}
+local stallRounds = 0
+local guiPending, lastConfirmTap = nil, 0
+local pool, poolKey, lastFen, prevPieces
+local hintFrames = {}
+local mode, alive = nil, true
+
+local PROVIDERS = { "lichess", "cdb", "aws", "chessapi", "v2" }
+
+local function allProvidersFailed()
+  for _, id in ipairs(PROVIDERS) do
+    if not failed[id] then return false end
+  end
+  return true
+end
+
+-- ===== session path =====
+local APP_PATHS = {
+  { "Chess", "Client", "App" },
+  { "ChessClient", "App" },
+  { "Chess", "App" },
 }
-if getgenv().RochessConfig then
-	for k, v in pairs(getgenv().RochessConfig) do Config[k] = v end
-end
-if uis.TouchEnabled then Config.moveDelay = math.max(Config.moveDelay, 0.4) end
 
-local C = {
-	running = true,
-	autoplay = Config.autoplay,
-	hints = Config.hints,
-	mode = "boot",
-	color = nil,
-	lastWarn = 0,
-	cooldown = 0,
-	failed = {},
-	pool = nil,
-	hintFor = nil,
-	computed = nil,
-	lastFen = nil,
-	awaitingPly = nil,
-	awaitingSince = 0,
-	computedG = nil,
-	guiState = "boot",
-	lastBoard = "",
-	expected = nil,
-	confirmAt = 0,
-	pendingPos = nil,
-	pendingTicks = 0,
-	ep = nil,
-	connections = {},
-}
-
-local function fetchText(url)
-	if typeof(request) == "function" then
-		local ok, r = pcall(request, { Url = url, Method = "GET" })
-		if ok and r and r.Success and typeof(r.Body) == "string" and r.Body ~= "" then return r.Body end
-	end
-	local ok, body = pcall(function() return game:HttpGet(url) end)
-	if ok and typeof(body) == "string" and body ~= "" then return body end
-	return nil
+local function getApp()
+  for _, path in ipairs(APP_PATHS) do
+    local cur = ReplicatedStorage
+    for i = 1, #path do
+      cur = cur and cur:FindFirstChild(path[i])
+    end
+    if cur then
+      local ok, m = pcall(require, cur)
+      if ok and type(m) == "table" and m.onBoardMove then return m, m.session end
+    end
+  end
+  return nil, nil
 end
 
-local function decodeJson(body)
-	local ok, data = pcall(function() return http:JSONDecode(body) end)
-	if ok and type(data) == "table" then return data end
-	return nil
+local function getLiveFen(session)
+  if not session then return nil end
+  local ok, fen = pcall(function()
+    local e = session.engine
+    if e and e.getFen then return e:getFen() end
+    return nil
+  end)
+  if ok and type(fen) == "string" and fen:find(" ", 1, true) then return fen end
+  return nil
 end
 
-local function postJson(url, bodyTable)
-	if typeof(request) ~= "function" then return nil end
-	local ok, r = pcall(request, {
-		Url = url,
-		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json" },
-		Body = http:JSONEncode(bodyTable),
-	})
-	if ok and type(r) == "table" and typeof(r.Body) == "string" and r.Body ~= "" then
-		return decodeJson(r.Body)
-	end
-	return nil
+local function myColorOf(session)
+  local ok, c = pcall(function() return tonumber(session.myColor) end)
+  if ok and (c == 1 or c == -1) then return c end
+  return Config.myColor or 1
 end
 
-local function fileOf(i) return (i - 1) % 8 + 1 end
-local function rankOf(i) return math.floor((i - 1) / 8) + 1 end
-local function indexOf(f, r) return (r - 1) * 8 + f end
-local function squareName(i) return string.char(96 + fileOf(i)) .. tostring(rankOf(i)) end
-local function moveId(m) return m.from .. ":" .. m.to .. ":" .. (m.promo or 0) end
-
-local function coordToIndex(coord)
-	local f = string.byte(coord:sub(1, 1)) - 96
-	local r = tonumber(coord:sub(2, 2))
-	if not (f >= 1 and f <= 8 and r and r >= 1 and r <= 8) then return nil end
-	return indexOf(f, r)
+local function ourTurnIn(session)
+  local fen = getLiveFen(session)
+  local mc = myColorOf(session)
+  if fen then
+    local turn = fen:match("%s([wb])%s")
+    if turn then return (turn == "w") == (mc == 1) end
+  end
+  local ok, r = pcall(function()
+    local t = session.isMyTurn
+    if type(t) == "function" then return t(session) == true end
+    if t ~= nil then return t == true end
+    return nil
+  end)
+  if ok and r ~= nil then return r end
+  return false
 end
 
-local function findType(text)
-	local low = text:lower()
-	for _, e in ipairs(TYPE_TOKENS) do
-		if low:find(e[1], 1, true) then return e[2] end
-	end
-	local single = low:match("^%a$")
-	if single and SINGLE_LETTER_TYPES[single] then return SINGLE_LETTER_TYPES[single] end
-	return nil
+-- ===== GUI fallback =====
+local function findSquares()
+  local pg = player:FindFirstChild("PlayerGui")
+  local ui = pg and pg:FindFirstChild("ChessUI")
+  local root = ui and ui:FindFirstChild("Root")
+  local board = root and root:FindFirstChild("Board")
+  return board and board:FindFirstChild("Squares")
 end
 
-local function findColor(text)
-	local low = text:lower()
-	if low:find("white", 1, true) then return 0 end
-	if low:find("black", 1, true) then return 1 end
-	if low:match("^w[%s_%-]") or low:match("^w[pPrRnNbBqQkK]") then return 0 end
-	if low:match("^b[%s_%-]") or low:match("^b[pPrRnNbBqQkK]") then return 1 end
-	return nil
+local function sqIndex(coord)
+  local f = coord:byte(1) - 96
+  local r = tonumber(coord:sub(2, 2)) or 1
+  return f + (r - 1) * 8
 end
 
-local function normalizePiece(raw)
-	if typeof(raw) ~= "string" then return nil end
-	local text = GLYPH_TO_PIECE[raw] or raw
-	text = text:match("^%s*(.-)%s*$")
-	if text == "" or text == "." then return nil end
-	local wl = text:match("^[wW]([pPrRnNbBqQkK])$")
-	if wl then return LETTER_TO_TYPE[wl:upper()] end
-	local bl = text:match("^[bB]([pPrRnNbBqQkK])$")
-	if bl then return 6 + LETTER_TO_TYPE[bl:upper()] end
-	local color, kind = findColor(text), findType(text)
-	if color and kind then return color == 0 and kind or kind + 6 end
-	return nil
+local function readPiece(square)
+  if Config.readPiece then
+    local ok, r = pcall(Config.readPiece, square)
+    if ok and r then return r end
+  end
+  if square.GetAttribute then
+    local ok, a = pcall(function() return square:GetAttribute("Piece") end)
+    if ok and type(a) == "string" and a ~= "" then return a end
+  end
+  local sv = square:FindFirstChild("Piece")
+  if sv and sv:IsA("StringValue") and sv.Value ~= "" then return sv.Value end
+  local img = square:FindFirstChildOfClass("ImageLabel")
+  if img then
+    local map = Config.imageMap
+    if map then
+      local ok, v = pcall(function()
+        return map[tostring(img.ImageRectOffset.X) .. "," .. tostring(img.ImageRectOffset.Y)]
+      end)
+      if ok and v then return v end
+    end
+    local letter = tostring(img.Name):match("([prnbqkPRNBQK])")
+    if letter then return letter end
+  end
+  return ""
 end
 
-local function countChar(text, char)
-	local n, cur = 0, 1
-	while true do
-		local found = text:find(char, cur, true)
-		if not found then break end
-		n += 1
-		cur = found + 1
-	end
-	return n
+local function readBoard(squares)
+  local pieces = {}
+  for i = 1, 64 do
+    local sq = squares:FindFirstChild("S" .. i)
+    pieces[i] = sq and readPiece(sq) or ""
+  end
+  return pieces
 end
 
-local function hasKings(text)
-	return countChar(text, "K") == 1 and countChar(text, "k") == 1
+local function inferEp(pieces)
+  if not prevPieces then return "" end
+  for i = 1, 64 do
+    local p = pieces[i]
+    if p ~= "" and prevPieces[i] == "" and (p == "P" or p == "p") then
+      local file = ((i - 1) % 8) + 1
+      local rank = math.ceil(i / 8)
+      local isW = p == "P"
+      local fromRank = isW and rank - 2 or rank + 2
+      if fromRank >= 1 and fromRank <= 8 then
+        local fromIdx = file + (fromRank - 1) * 8
+        if prevPieces[fromIdx] == p then
+          local epRank = isW and rank - 1 or rank + 1
+          for _, df in ipairs({ -1, 1 }) do
+            local nf = file + df
+            if nf >= 1 and nf <= 8 then
+              local np = pieces[nf + (epRank - 1) * 8]
+              if (isW and np == "p") or ((not isW) and np == "P") then
+                return string.char(96 + file) .. epRank
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return ""
 end
 
-local function boardToFen(text, turn, ep)
-	local rows = {}
-	for rank = 8, 1, -1 do
-		local row, empty = {}, 0
-		for file = 1, 8 do
-			local code = CHAR_TO_PIECE[text:sub(indexOf(file, rank), indexOf(file, rank))]
-			if not code or code == 0 then
-				empty += 1
-			else
-				if empty > 0 then row[#row + 1] = tostring(empty); empty = 0 end
-				row[#row + 1] = PIECE_TO_CHAR[code]
-			end
-		end
-		if empty > 0 then row[#row + 1] = tostring(empty) end
-		rows[#rows + 1] = table.concat(row)
-	end
-	local castling = ""
-	if text:sub(5,5) == "K" and text:sub(8,8) == "R" then castling ..= "K" end
-	if text:sub(5,5) == "K" and text:sub(1,1) == "R" then castling ..= "Q" end
-	if text:sub(61,61) == "k" and text:sub(64,64) == "r" then castling ..= "k" end
-	if text:sub(61,61) == "k" and text:sub(57,57) == "r" then castling ..= "q" end
-	if castling == "" then castling = "-" end
-	return table.concat(rows, "/") .. " " .. (turn == 0 and "w" or "b") .. " " .. castling .. " " .. (ep and squareName(ep) or "-") .. " 0 1"
+local function boardToFen(pieces, ep, turn)
+  local ranks = {}
+  for rank = 8, 1, -1 do
+    local row, empty = {}, 0
+    for file = 1, 8 do
+      local p = pieces[file + (rank - 1) * 8]
+      if p == "" then
+        empty = empty + 1
+      else
+        if empty > 0 then row[#row + 1] = tostring(empty); empty = 0 end
+        row[#row + 1] = p
+      end
+    end
+    if empty > 0 then row[#row + 1] = tostring(empty) end
+    ranks[#ranks + 1] = table.concat(row)
+  end
+  local c = {}
+  if pieces[5] == "K" and pieces[8] == "R" then c[#c + 1] = "K" end
+  if pieces[5] == "K" and pieces[1] == "R" then c[#c + 1] = "Q" end
+  if pieces[61] == "k" and pieces[64] == "r" then c[#c + 1] = "k" end
+  if pieces[61] == "k" and pieces[57] == "r" then c[#c + 1] = "q" end
+  local castling = #c > 0 and table.concat(c) or "-"
+  return table.concat(ranks, "/") .. " " .. turn .. " " .. castling .. " " .. (ep ~= "" and ep or "-") .. " 0 1"
 end
 
 local function fenToText(fen)
-	local placement = fen:match("^(%S+)")
-	if not placement then return nil end
-	local rows = {}
-	for row in placement:gmatch("[^/]+") do rows[#rows + 1] = row end
-	if #rows ~= 8 then return nil end
-	local text = table.create(64)
-	for i = 1, 64 do text[i] = "." end
-	for rank = 1, 8 do
-		local row = rows[9 - rank]
-		local file, i = 1, 1
-		while i <= #row do
-			local c = row:sub(i, i)
-			local n = tonumber(c)
-			if n then
-				file += n
-			else
-				text[indexOf(file, rank)] = c
-				file += 1
-			end
-			i += 1
-		end
-	end
-	return table.concat(text)
+  local p = split(fen)
+  if not p[1] then return "" end
+  return (p[1]:gsub("/", "\n"))
 end
 
-local function moveFromUci(uci, text)
-	local from, to = coordToIndex(uci:sub(1, 2)), coordToIndex(uci:sub(3, 4))
-	if not (from and to) then return nil end
-	local move = { from = from, to = to }
-	local piece = text:sub(from, from)
-	if (piece == "K" or piece == "k") and math.abs(fileOf(to) - fileOf(from)) == 2 then
-		move.castle = fileOf(to) == 7 and "k" or "q"
-	end
-	if piece == "P" or piece == "p" then
-		if fileOf(from) ~= fileOf(to) and text:sub(to, to) == "." then
-			move.epVictim = indexOf(fileOf(to), rankOf(from))
-		end
-		local tr = rankOf(to)
-		if tr == 1 or tr == 8 then
-			move.promo = SINGLE_LETTER_TYPES[uci:sub(5, 5):lower()] or 5
-		end
-	end
-	return move
+local function shown(inst)
+  local o = inst
+  while o and o ~= game do
+    if o:IsA("GuiObject") and o.Visible == false then return false end
+    o = o.Parent
+  end
+  return true
 end
 
-local function applyMove(text, move)
-	local piece = text:sub(move.from, move.from)
-	if not piece or piece == "." then return nil end
-	local chars = table.create(64)
-	for i = 1, 64 do chars[i] = text:sub(i, i) end
-	if move.epVictim then chars[move.epVictim] = "." end
-	if move.castle then
-		local r = rankOf(move.from)
-		local rookFrom, rookTo
-		if move.castle == "k" then rookFrom, rookTo = indexOf(8, r), indexOf(6, r)
-		else rookFrom, rookTo = indexOf(1, r), indexOf(4, r) end
-		chars[rookTo] = chars[rookFrom]
-		chars[rookFrom] = "."
-	end
-	if move.promo then
-		local white = piece == piece:upper()
-		local letter = PROMO_CHAR[move.promo] or "Q"
-		chars[move.to] = white and letter or letter:lower()
-	else
-		chars[move.to] = piece
-	end
-	chars[move.from] = "."
-	return table.concat(chars)
+local function scanTexts(root, visit, depth)
+  depth = depth or 0
+  if depth > 6 then return end
+  local ok, children = pcall(function() return root:GetChildren() end)
+  if not ok then return end
+  for _, ch in ipairs(children) do
+    if ch:IsA("TextLabel") or ch:IsA("TextButton") then
+      local t = tostring(ch.Text or ""):lower()
+      if t ~= "" and visit(ch, t) then return end
+    end
+    scanTexts(ch, visit, depth + 1)
+  end
 end
 
-local function inferEp(oldPos, newPos, moverColor)
-	local diffs = {}
-	for i = 1, 64 do
-		local b, a = oldPos:sub(i, i), newPos:sub(i, i)
-		if b ~= a then diffs[#diffs + 1] = { index = i, before = b, after = a } end
-	end
-	if #diffs ~= 2 then return nil end
-	local pawnChar = moverColor == 0 and "P" or "p"
-	local source, dest = nil, nil
-	for _, d in ipairs(diffs) do
-		if d.before == pawnChar and d.after == "." then source = d.index end
-		if d.before == "." and d.after == pawnChar then dest = d.index end
-	end
-	if source and dest and math.abs(rankOf(dest) - rankOf(source)) == 2 then
-		return math.floor((source + dest) / 2)
-	end
-	return nil
+local function guiState()
+  local pg = player:FindFirstChild("PlayerGui")
+  if not pg then return nil end
+  local ui = pg:FindFirstChild("ChessUI")
+  local hasConfirm, hasTurn, hasWait = false, false, false
+  local function visit(ch, t)
+    if not shown(ch) then return false end
+    if t:find("confirm", 1, true) then hasConfirm = true; return true end
+    if t:find("your turn", 1, true) or t:find("your move", 1, true) then hasTurn = true end
+    if t:find("waiting", 1, true) or t:find("opponent", 1, true) then hasWait = true end
+    return false
+  end
+  if ui then scanTexts(ui, visit) end
+  if not (hasConfirm or hasTurn or hasWait) then scanTexts(pg, visit) end
+  if hasConfirm then return "confirm" end
+  if hasTurn then return "turn" end
+  if hasWait then return "wait" end
+  return nil
 end
 
-local function normEval(v)
-	if v == nil then return nil end
-	if type(v) == "number" then return math.abs(v) > 10 and v / 100 or v end
-	local s = tostring(v)
-	if s:sub(1, 1) == "#" then return s end
-	local n = tonumber(s)
-	if not n then return nil end
-	return math.abs(n) > 10 and n / 100 or n
+local function centerOf(inst)
+  local p, s = inst.AbsolutePosition, inst.AbsoluteSize
+  return Vector2.new(p.X + s.X / 2, p.Y + s.Y / 2)
 end
 
-local function firstToken(bestmove)
-	if type(bestmove) ~= "string" then return nil end
-	local tok = bestmove:match("^bestmove%s+(%S+)") or bestmove:match("(%S+)")
-	if tok and tok ~= "0000" and #tok >= 4 then return tok end
-	return nil
+local function tap(pos)
+  pcall(function() VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1) end)
+  task.wait(0.05)
+  pcall(function() VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1) end)
 end
 
-local function isUci(s)
-	return typeof(s) == "string" and s:match("^%a[1-8][a-h][1-8][%a]?$") ~= nil
+local function findButton(root, needle)
+  local hit = nil
+  local ok, children = pcall(function() return root:GetDescendants() end)
+  if not ok then return nil end
+  for _, ch in ipairs(children) do
+    if (ch:IsA("TextButton") or ch:IsA("ImageButton")) and shown(ch) then
+      local t = tostring(ch.Text or ""):lower() .. " " .. tostring(ch.Name or ""):lower()
+      if t:find(needle, 1, true) then hit = ch; break end
+    end
+  end
+  return hit
 end
 
-local function findUci(t, depth)
-	if type(t) ~= "table" or depth > 4 then return nil end
-	for _, k in ipairs({ "move", "bestMove", "bestmove", "uci" }) do
-		local v = t[k]
-		if type(v) == "string" then
-			local coord = isUci(v) and v or firstToken(v)
-			if isUci(coord) then return coord end
-		end
-	end
-	if type(t.from) == "string" and type(t.to) == "string" then
-		local coord = t.from .. t.to
-		if isUci(coord) then
-			if type(t.promotion) == "string" and #t.promotion == 1 then coord = coord .. t.promotion end
-			return coord
-		end
-	end
-	for _, k in ipairs({ "pv", "line" }) do
-		local v = t[k]
-		if type(v) == "table" and isUci(v[1]) then return v[1] end
-		if type(v) == "string" then
-			local m = v:match("%S+")
-			if isUci(m) then return m end
-		end
-	end
-	for _, v in pairs(t) do
-		if type(v) == "table" then
-			local coord = findUci(v, depth + 1)
-			if coord then return coord end
-		end
-	end
-	return nil
+local function findConfirm()
+  local pg = player:FindFirstChild("PlayerGui")
+  if not pg then return nil end
+  local ui = pg:FindFirstChild("ChessUI")
+  if ui then
+    local b = findButton(ui, "confirm")
+    if b then return b end
+  end
+  return findButton(pg, "confirm")
 end
 
-local function findNum(t, keys, depth)
-	if type(t) ~= "table" or depth > 4 then return nil end
-	for _, k in ipairs(keys) do
-		local v = t[k]
-		if type(v) == "number" then return v end
-		if type(v) == "string" then
-			local n = tonumber(v)
-			if n then return n end
-		end
-	end
-	for _, v in pairs(t) do
-		if type(v) == "table" then
-			local n = findNum(v, keys, depth + 1)
-			if n then return n end
-		end
-	end
-	return nil
+local PROMO_NAME = { q = "queen", r = "rook", b = "bishop", n = "knight" }
+
+local function findPromoBtn(root, promo)
+  local full = PROMO_NAME[promo] or "queen"
+  local needles = { full, "promo" .. promo, promo }
+  for _, n in ipairs(needles) do
+    local b = findButton(root, n)
+    if b then return b end
+  end
+  return nil
 end
 
-local function findLine(t, depth)
-	if type(t) ~= "table" or depth > 4 then return nil end
-	for _, k in ipairs({ "continuation", "continuationArr", "pv", "line" }) do
-		local v = t[k]
-		if type(v) == "string" and v ~= "" then return v end
-		if type(v) == "table" and type(v[1]) == "string" then return table.concat(v, " ") end
-	end
-	for _, v in pairs(t) do
-		if type(v) == "table" then
-			local line = findLine(v, depth + 1)
-			if line then return line end
-		end
-	end
-	return nil
+local function clickPlay(mv, fen)
+  local squares = findSquares()
+  if not squares then return false end
+  local sf = squares:FindFirstChild("S" .. sqIndex(mv:sub(1, 2)))
+  local st = squares:FindFirstChild("S" .. sqIndex(mv:sub(3, 4)))
+  if not sf or not st then return false end
+  tap(centerOf(sf)); task.wait(0.45)
+  tap(centerOf(st)); task.wait(0.45)
+  local promo = mv:sub(5, 5)
+  if promo ~= "" then
+    local pg = player:FindFirstChild("PlayerGui")
+    local ui = pg and pg:FindFirstChild("ChessUI")
+    local btn = ui and findPromoBtn(ui, promo)
+    if not btn and pg then btn = findPromoBtn(pg, promo) end
+    if btn then tap(centerOf(btn)); task.wait(0.4) end
+  end
+  local cf = findConfirm()
+  if cf then tap(centerOf(cf)); task.wait(0.4) end
+  return true
 end
 
-local function genericCandidate(data, source, defaultDepth, failed)
-	if type(data) ~= "table" then return nil end
-	local coord = findUci(data, 0)
-	if not coord or failed[coord] then return nil end
-	local d = findNum(data, { "depth" }, 0) or defaultDepth
-	local eval = nil
-	local mate = findNum(data, { "mate" }, 0)
-	if mate and mate ~= 0 then
-		eval = "#" .. tostring(mate)
-	else
-		local ev = findNum(data, { "eval", "evaluation", "centipawns" }, 0)
-		if ev then eval = normEval(ev) end
-	end
-	return { coord = coord, eval = eval, line = findLine(data, 0), source = source .. " d" .. tostring(d), depth = d }
+local function detectGuiColor(squares)
+  if Config.myColor then return Config.myColor end
+  local s1 = squares:FindFirstChild("S1")
+  local s64 = squares:FindFirstChild("S64")
+  -- a1 (S1) at bottom of screen = white's view
+  if s1 and s64 and s1.AbsolutePosition.Y > s64.AbsolutePosition.Y then return 1 end
+  return -1
 end
 
--- ===================== UNIFIED ENGINE CORE =====================
--- GATHER providers (clock-gated) -> SORT (depth desc, provider rank asc)
--- -> SELECT first non-rejected from pool (rejection retries instantly, no refetch)
-
-local function finishPool(list)
-	table.sort(list, function(a, b)
-		local da, db = a.depth or 0, b.depth or 0
-		if da ~= db then return da > db end
-		return (a.rank or 9) < (b.rank or 9)
-	end)
-	return list
-end
-
-local function gather(fen, depth, failed, ms)
-	ms = ms or 60000
-	local enc = http:UrlEncode(fen)
-	local d = math.clamp(depth or 15, 5, 15)
-	local list = {}
-	local function take(c, rank)
-		if c and isUci(c.coord) and not failed[c.coord] then
-			c.rank = rank
-			list[#list + 1] = c
-		end
-	end
-	local function deepest()
-		local m = 0
-		for _, c in ipairs(list) do
-			local cd = c.depth or 0
-			if cd > m then m = cd end
-		end
-		return m
-	end
-
-	-- 1) Lichess cached evals: depth 30-65, instant on known positions
-	local j = decodeJson(fetchText("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=1") or "")
-	if j and type(j.pvs) == "table" and j.pvs[1] and type(j.pvs[1].moves) == "string" then
-		local eval = nil
-		if j.pvs[1].cp then eval = j.pvs[1].cp / 100
-		elseif type(j.pvs[1].mate) == "number" and j.pvs[1].mate ~= 0 then eval = "#" .. tostring(j.pvs[1].mate) end
-		take({ coord = j.pvs[1].moves:match("%S+"), eval = eval, source = "Stockfish (Lichess)", depth = tonumber(j.depth) or 0 }, 1)
-	end
-	if deepest() >= 24 then return finishPool(list) end
-
-	-- 2) ChessDB deep book/cloud lines (often depth 40+)
-	local b = decodeJson(fetchText("https://www.chessdb.cn/cdb.php?action=querypv&board=" .. enc .. "&json=1") or "")
-	if b and b.status == "ok" and type(b.pv) == "table" and type(b.pv[1]) == "string" then
-		local eval = nil
-		if type(b.score) == "number" and math.abs(b.score) < 1000 then eval = b.score / 100 end
-		take({ coord = b.pv[1], eval = eval, line = table.concat(b.pv, " "), source = "ChessDB", depth = tonumber(b.depth) or 0 }, 2)
-	end
-	if deepest() >= 24 then return finishPool(list) end
-
-	-- 3) stockfish.online v2: reliable floor, max depth 15
-	local data = decodeJson(fetchText("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. d) or "")
-	if data and data.success then
-		take({
-			coord = firstToken(data.bestmove),
-			eval = data.mate and ("#" .. tostring(data.mate)) or normEval(data.evaluation or data.eval),
-			line = type(data.continuation) == "string" and data.continuation or nil,
-			source = "Stockfish Cloud d" .. d,
-			depth = d,
-		}, 3)
-	end
-
-	-- 4) Stockfish 19 deep API (depth up to 20), only when clock allows
-	if ms >= 35000 and deepest() < 20 then
-		local dAws = math.min(d + 5, 20)
-		take(genericCandidate(postJson("https://engine.aws-prac-route53.com/v1", {
-			fen = fen,
-			depth = dAws,
-			maxThinkingTime = math.min(4000, math.max(1200, math.floor(ms / 10))),
-		}), "Stockfish 19 deep", dAws, failed), 4)
-	end
-	if deepest() >= 24 then return finishPool(list) end
-
-	-- 5) chess-api.com (Stockfish 19, depth up to 18), long clocks only
-	if ms >= 180000 and deepest() < 18 then
-		local dApi = math.min(d + 3, 18)
-		take(genericCandidate(postJson("https://chess-api.com/v1", {
-			fen = fen,
-			depth = dApi,
-		}), "Stockfish 19 (chess-api)", dApi, failed), 5)
-	end
-
-	-- 6) pixelcubed (depth up to 25), very long clocks only
-	if ms >= 300000 and deepest() < 25 then
-		local dPix = math.min(d + 10, 25)
-		take(genericCandidate(postJson("https://stockfish.pixelcubed.com/analyze", {
-			fen = fen,
-			depth = dPix,
-			multiPV = 1,
-		}), "Stockfish deep", dPix, failed), 6)
-	end
-
-	return finishPool(list)
-end
-
-local function ensurePool(fen, depth, failed, ms)
-	local p = C.pool
-	if p and p.fen == fen and p.depth == depth and #p.list > 0 then
-		return p.list
-	end
-	local list = gather(fen, depth, failed, ms)
-	C.pool = { fen = fen, depth = depth, list = list }
-	return list
-end
-
-local function selectFromPool(fen, depth, failed, ms)
-	local list = ensurePool(fen, depth, failed, ms)
-	for _, c in ipairs(list) do
-		if not failed[c.coord] then
-			return c
-		end
-	end
-	return nil
-end
-
-local function poolExhausted()
-	local p = C.pool
-	if not p or #p.list == 0 then return false end
-	for _, c in ipairs(p.list) do
-		if not C.failed[c.coord] then return false end
-	end
-	return true
-end
--- ===============================================================
-
-local AppCache
-local function getApp()
-	if AppCache then return AppCache end
-	local paths = { { "Chess", "Client", "App" }, { "ChessClient", "App" }, { "Chess", "App" } }
-	for _, path in ipairs(paths) do
-		local ok, mod = pcall(function()
-			local node = rs
-			for _, name in ipairs(path) do
-				node = node:FindFirstChild(name)
-				if not node then return nil end
-			end
-			return require(node)
-		end)
-		if ok and type(mod) == "table" then
-			AppCache = mod
-			return AppCache
-		end
-	end
-	return nil
-end
-
-local function getSession()
-	local app = getApp()
-	local s = app and app.session
-	return type(s) == "table" and s or nil
-end
-
-local function getFen(s)
-	local e = s and s.engine
-	if type(e) ~= "table" or type(e.getFen) ~= "function" then return nil end
-	local ok, fen = pcall(function() return e:getFen() end)
-	if ok and type(fen) == "string" and fen ~= "" then return fen end
-	return nil
-end
-
-local function myClockMs(s)
-	if type(s.clockFor) ~= "function" or s.myColor == nil then return nil end
-	local ok, ms = pcall(function() return s:clockFor(s.myColor) end)
-	if ok and type(ms) == "number" then return ms end
-	return nil
-end
-
-local function pickDepth(s)
-	local d = Config.stockfishDepth
-	local ms = myClockMs(s)
-	if ms then
-		if ms < 12000 then d = math.min(d, 10)
-		elseif ms < 30000 then d = math.min(d, 12)
-		elseif ms < 60000 then d = math.min(d, 14) end
-	end
-	return math.clamp(d, 5, 15)
-end
-
-local Squares
-local function getSquares()
-	if Squares and Squares.Parent then return Squares end
-	local chess = playerGui:FindFirstChild("ChessUI")
-	Squares = chess and chess:FindFirstChild("Squares", true)
-	return Squares
-end
-
-local function squareFrame(i)
-	local s = getSquares()
-	return s and s:FindFirstChild("S" .. i)
-end
-
-local function tryReadPiece(o)
-	if Config.readPiece then
-		local ok, raw = pcall(Config.readPiece, o)
-		if ok and raw then
-			local code = normalizePiece(raw)
-			if code then return code end
-		end
-	end
-	for _, attr in ipairs({ "Piece", "piece", "PieceType", "Type", "ChessPiece" }) do
-		local ok, value = pcall(function() return o:GetAttribute(attr) end)
-		if ok and value ~= nil then
-			local code = normalizePiece(tostring(value))
-			if code then return code end
-		end
-	end
-	if (o:IsA("TextLabel") or o:IsA("TextButton")) and o.Text ~= "" then
-		local code = normalizePiece(o.Text)
-		if code then return code end
-	end
-	if o:IsA("ImageLabel") or o:IsA("ImageButton") then
-		if Config.imageMap then
-			local key = tostring(o.ImageRectOffset)
-			local mapped = Config.imageMap[key] or Config.imageMap[tostring(o.ImageRectOffset.X) .. "," .. tostring(o.ImageRectOffset.Y)]
-			if mapped then
-				local code = normalizePiece(tostring(mapped))
-				if code then return code end
-			end
-		end
-		local img = tostring(o.Image):lower()
-		local color = img:find("white", 1, true) and 0 or (img:find("black", 1, true) and 1 or nil)
-		local kind = findType(img)
-		if color and kind then return color == 0 and kind or kind + 6 end
-	end
-	return normalizePiece(o.Name)
-end
-
-local function readSquare(i)
-	local fr = squareFrame(i)
-	if not fr then return 0 end
-	local function try(o)
-		local code = tryReadPiece(o)
-		if code then return code end
-		for _, d in ipairs(o:GetChildren()) do
-			code = tryReadPiece(d)
-			if code then return code end
-			for _, dd in ipairs(d:GetChildren()) do
-				code = tryReadPiece(dd)
-				if code then return code end
-			end
-		end
-		return nil
-	end
-	return try(fr) or 0
-end
-
-local function readSquaresText()
-	local chars = table.create(64)
-	for i = 1, 64 do chars[i] = PIECE_TO_CHAR[readSquare(i)] end
-	return table.concat(chars)
-end
-
-local function resolveGuiColor(text)
-	if Config.myColor ~= "auto" then
-		C.color = Config.myColor == "b" and 1 or 0
-		return
-	end
-	local wk, bk = nil, nil
-	for i = 1, 64 do
-		local c = text:sub(i, i)
-		if c == "K" then wk = i end
-		if c == "k" then bk = i end
-	end
-	if wk and bk then
-		local wf, bf = squareFrame(wk), squareFrame(bk)
-		if wf and bf then
-			local wy = wf.AbsolutePosition.Y + wf.AbsoluteSize.Y / 2
-			local by = bf.AbsolutePosition.Y + bf.AbsoluteSize.Y / 2
-			C.color = wy > by and 0 or 1
-		else
-			C.color = 0
-		end
-	else
-		C.color = 0
-	end
-	print("[RoChess] playing as " .. (C.color == 0 and "White" or "Black"))
-end
-
-local function clickSquare(i)
-	local fr = squareFrame(i)
-	if not fr then return false end
-	local ap, sz = fr.AbsolutePosition, fr.AbsoluteSize
-	local x, y = ap.X + sz.X / 2, ap.Y + sz.Y / 2
-	pcall(function()
-		vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
-		task.wait(0.08)
-		vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
-	end)
-	return true
-end
-
-local function findPromotionButton()
-	local wanted = LETTER_TO_TYPE[Config.promote:upper()] or 5
-	for _, inst in ipairs(playerGui:GetDescendants()) do
-		if inst:IsA("GuiButton") and inst.Visible and inst.AbsoluteSize.X > 0 then
-			local node, relevant = inst, false
-			for _ = 1, 4 do
-				if not node then break end
-				if node.Name:lower():find("promo", 1, true) then relevant = true; break end
-				node = node.Parent
-			end
-			if relevant then
-				local text = (typeof(inst.Text) == "string" and inst.Text or "") .. inst.Name
-				local kind = findType(text)
-				if kind == wanted or text:find("♕", 1, true) or text:find("♛", 1, true) then
-					return inst
-				end
-			end
-		end
-	end
-	return nil
-end
-
-local function playMoveGui(move)
-	if not clickSquare(move.from) then return false end
-	task.wait(Config.moveDelay)
-	if not clickSquare(move.to) then return false end
-	if move.promo then
-		task.wait(0.3)
-		local button = findPromotionButton()
-		if button then
-			pcall(function()
-				local ap, sz = button.AbsolutePosition, button.AbsoluteSize
-				local x, y = ap.X + sz.X / 2, ap.Y + sz.Y / 2
-				vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
-				task.wait(0.08)
-				vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
-			end)
-		end
-	end
-	return true
-end
-
-local hintFrames, hintArrow = {}, false
-
+-- ===== hints =====
 local function clearHint()
-	if hintArrow then
-		local app = getApp()
-		if app and app.board then pcall(function() app.board:setArrow("rochess_hint", nil) end) end
-		hintArrow = false
-	end
-	for _, f in ipairs(hintFrames) do pcall(function() f:Destroy() end) end
-	hintFrames = {}
-	C.hintFor = nil
+  for _, f in ipairs(hintFrames) do pcall(function() f:Destroy() end) end
+  hintFrames = {}
 end
 
-local function drawHint(move)
-	clearHint()
-	local app = getApp()
-	if app and app.board and type(app.board.setArrow) == "function" then
-		if pcall(function() app.board:setArrow("rochess_hint", move.from, move.to) end) then
-			hintArrow = true
-		end
-	end
-	local squares = getSquares()
-	if squares then
-		local sp = squares.AbsolutePosition
-		for _, idx in ipairs({ move.from, move.to }) do
-			local fr = squareFrame(idx)
-			if fr then
-				local fp, fs = fr.AbsolutePosition, fr.AbsoluteSize
-				local f = Instance.new("Frame")
-				f.BackgroundTransparency = 0.45
-				f.BackgroundColor3 = Color3.fromRGB(80, 255, 120)
-				f.Position = UDim2.fromOffset(fp.X - sp.X, fp.Y - sp.Y)
-				f.Size = UDim2.fromOffset(fs.X, fs.Y)
-				f.ZIndex = 10
-				f.Parent = squares
-				hintFrames[#hintFrames + 1] = f
-			end
-		end
-	end
-	C.hintFor = moveId(move)
+local function drawHint(mv)
+  if not cfg.Hints then clearHint() return end
+  local squares = findSquares()
+  if not squares then return end
+  clearHint()
+  local function mark(coord, color)
+    local sq = squares:FindFirstChild("S" .. sqIndex(coord))
+    if not sq then return end
+    local f = Instance.new("Frame")
+    f.Position = UDim2.fromOffset(
+      sq.AbsolutePosition.X - squares.AbsolutePosition.X,
+      sq.AbsolutePosition.Y - squares.AbsolutePosition.Y)
+    f.Size = UDim2.fromOffset(sq.AbsoluteSize.X, sq.AbsoluteSize.Y)
+    f.BackgroundColor3 = color
+    f.BackgroundTransparency = 0.45
+    f.BorderSizePixel = 0
+    f.ZIndex = 50
+    f.Parent = squares
+    hintFrames[#hintFrames + 1] = f
+  end
+  mark(mv:sub(1, 2), Color3.fromRGB(255, 165, 0))
+  mark(mv:sub(3, 4), Color3.fromRGB(0, 200, 90))
 end
 
-local function maybeHint(move)
-	if C.hints and C.hintFor ~= moveId(move) then
-		drawHint(move)
-	end
+-- ===== failure accounting =====
+local function netFail(id, now)
+  netFails[id] = (netFails[id] or 0) + 1
+  cooldowns[id] = now + math.min(30000, 10000 * netFails[id])
 end
 
-local function analyze(fen, text, ourColor, failed, depth, ms)
-	local c = selectFromPool(fen, depth, failed, ms)
-	if not c then return nil end
-	local move = moveFromUci(c.coord, text)
-	if not move then
-		failed[c.coord] = true
-		return nil
-	end
-	if failed[moveId(move)] then return nil end
-	local eval = c.eval
-	if ourColor == 1 and type(eval) == "number" then eval = -eval end
-	return { move = move, uci = c.coord, eval = eval, line = c.line, source = c.source, fen = fen }
+local function netOk(id)
+  netFails[id] = 0
 end
 
-local function evalText(v)
-	if type(v) == "number" then return string.format("%+.2f", v) end
-	if type(v) == "string" then return v end
-	return "?"
+local function handleAnalyzeFail(cands)
+  local now = os.clock() * 1000
+  for _, c in ipairs(cands) do
+    failed[c.id] = true
+    rejectedMoves[c.mv] = true
+    cooldowns[c.id] = now + 45000
+  end
 end
 
-local function lineText(line)
-	if type(line) ~= "string" or line == "" then return "" end
-	local out = {}
-	for tok in line:gmatch("%S+") do
-		out[#out + 1] = tok
-		if #out >= 8 then break end
-	end
-	return " | " .. table.concat(out, " ")
+-- ===== unified engine core =====
+local function gather(fen, d, budgetMs, now)
+  if not fen or fen == "" then return {} end
+  local out, deep = {}, false
+  local t0 = os.clock()
+  local hardMs = budgetMs + 700
+  local function elapsed() return (os.clock() - t0) * 1000 end
+  local function left() return budgetMs - elapsed() end
+  local function hardLeft() return hardMs - elapsed() end
+  local function may(need)
+    return (not deep) and (left() > need or (#out == 0 and hardLeft() > 0))
+  end
+  local function share(cap)
+    local room = math.min(left(), hardLeft())
+    if room < 350 then room = 350 end
+    return math.min(cap, room)
+  end
+  local function hot(id) return not (failed[id] or (cooldowns[id] and cooldowns[id] > now)) end
+  local function offer(id, label, rank, dd, ev, mv, pvv)
+    if not isUci(mv) or rejectedMoves[mv] then return end
+    out[#out + 1] = { id = id, name = label, rank = rank, d = dd, eval = ev, mv = mv, pv = pvv }
+    if dd >= 24 then deep = true end
+  end
+  local myColor = (fen:find(" w ", 1, true) and 1) or -1
+  local budgetSec = math.floor(budgetMs / 1000)
+
+  -- 1 · lichess cloud cache (instant, deepest on hit; max 40% of budget)
+  if may(0) and hot("lichess") then
+    local body = timed(function()
+      return getUrl("https://lichess.org/api/cloud-eval?fen=" .. enc(fen) .. "&multiPv=1")
+    end, share(math.min(1200, budgetMs * 0.4)))
+    if not body then
+      netFail("lichess", now)
+    else
+      local j = decodeJson(body)
+      if type(j) ~= "table" then
+        netFail("lichess", now)
+      elseif j.error then
+        netFail("lichess", now)
+      else
+        local p = j.pvs and j.pvs[1]
+        if p and type(p.moves) == "string" and p.moves ~= "" then
+          local dd = tonumber(j.depth) or 0
+          offer("lichess", "lichess d" .. dd, 1, dd,
+            fmtEval(toPawns(p.cp), p.mate, myColor == -1),
+            uciOf(p.moves), trimPv(p.moves, 8))
+          netOk("lichess")
+        else
+          failed.lichess = true
+        end
+      end
+    end
+  end
+
+  -- 2 · chessdb PV (fast, deep in openings; max 50% of budget)
+  if may(200) and hot("cdb") then
+    local body = timed(function()
+      return getUrl("https://chessdb.cn/cdb.php?action=querypv&board=" .. enc(fen) .. "&json=1")
+    end, share(math.min(1500, budgetMs * 0.5)))
+    if not body then
+      netFail("cdb", now)
+    else
+      local j = decodeJson(body)
+      if type(j) ~= "table" then
+        netFail("cdb", now)
+      elseif j.status == "ok" and type(j.pv) == "table" and j.pv[1] then
+        local dd = tonumber(j.depth) or 0
+        offer("cdb", "chessdb d" .. dd, 2, dd,
+          fmtEval(toPawns(j.score), nil, false),
+          uciOf(j.pv[1]), trimPv(table.concat(j.pv, " "), 8))
+        netOk("cdb")
+      elseif j.status == "unknown" then
+        failed.cdb = true
+      else
+        netFail("cdb", now)
+      end
+    end
+  end
+
+  -- 3 · SF19 (aws) — thinking capped to the time actually left
+  if may(1400) and hot("aws") then
+    local mtt = math.clamp(math.floor(left() - 700), 700, 3500)
+    local body = timed(function()
+      return postJson("https://engine.aws-prac-route53.com/v1",
+        { fen = fen, depth = math.clamp(d + 5, 1, 20), maxThinkingTime = mtt, skillLevel = 20 })
+    end, share(99999))
+    if not body then
+      netFail("aws", now)
+    else
+      local j = decodeJson(body)
+      local mv, dd, ev, pv2, mate = nil, 0, nil, "", nil
+      if type(j) == "table" then
+        mv = uciOf(j.bestmove or j.move or j.moveUci)
+        dd = tonumber(j.depth) or tonumber(j.d) or 0
+        ev = toPawns(j.evaluation or j.eval or j.score or j.centipawns)
+        mate = j.mate
+        pv2 = pvText(j.continuation or j.pv or j.line or j.continuationArr, 8)
+      end
+      if mv then
+        offer("aws", "aws d" .. dd, 3, dd, fmtEval(ev, mate, false), mv, pv2)
+        netOk("aws")
+      elseif type(j) == "table" and j.error then
+        netFail("aws", now)
+      elseif type(j) == "table" then
+        failed.aws = true
+      else
+        netFail("aws", now)
+      end
+    end
+  end
+
+  -- 4 · chess-api SF19 — depth = min(budget-allowed, Depth setting)
+  if may(900) and hot("chessapi") then
+    local dcap = math.max(1, math.min(math.min(16, 11 + budgetSec), d))
+    local body = timed(function()
+      return postJson("https://chess-api.com/v1",
+        { fen = fen, depth = dcap, maxThinkingTime = 100 })
+    end, share(99999))
+    if not body then
+      netFail("chessapi", now)
+    else
+      local j = decodeJson(body)
+      local mv, dd, ev, pv2, mate = nil, dcap, nil, "", nil
+      if type(j) == "table" then
+        mv = uciOf(j.move)
+        dd = tonumber(j.depth) or dcap
+        local cp = tonumber(j.centipawns)
+        ev = cp and (cp / 100) or tonumber(j.eval)
+        mate = j.mate
+        pv2 = pvText(j.continuationArr, 8)
+      end
+      if mv then
+        offer("chessapi", "chess-api d" .. dd, 4, dd, fmtEval(ev, mate, false), mv, pv2)
+        netOk("chessapi")
+      elseif type(j) == "table" and j.error then
+        netFail("chessapi", now)
+      elseif type(j) == "table" then
+        failed.chessapi = true
+      else
+        netFail("chessapi", now)
+      end
+    end
+  end
+
+  -- 5 · stockfish.online v2 (depth capped by Depth setting, max 15)
+  if may(1200) and hot("v2") then
+    local vd = math.clamp(d, 1, 15)
+    local body = timed(function()
+      return getUrl("https://stockfish.online/api/v2.php?fen=" .. enc(fen) .. "&depth=" .. vd)
+    end, share(99999))
+    if not body then
+      netFail("v2", now)
+    else
+      local j = decodeJson(body)
+      local mv, ev, pv2, mate = nil, nil, "", nil
+      if type(j) == "table" and j.success then
+        mv = uciOf(j.bestmove)
+        ev = toPawns(j.evaluation)
+        mate = j.mate
+        pv2 = trimPv(j.continuation or "", 8)
+      end
+      if mv then
+        offer("v2", "stockfish d" .. vd, 5, vd, fmtEval(ev, mate, false), mv, pv2)
+        netOk("v2")
+      elseif type(j) == "table" and j.success == false then
+        failed.v2 = true
+      else
+        netFail("v2", now)
+      end
+    end
+  end
+
+  table.sort(out, function(a, b)
+    if a.d ~= b.d then return a.d > b.d end
+    return a.rank < b.rank
+  end)
+  local seen, uniq = {}, {}
+  for _, c in ipairs(out) do
+    if not seen[c.mv] then seen[c.mv] = true; uniq[#uniq + 1] = c end
+  end
+  return uniq
 end
 
-local function bookMove(text, ucis, color)
-	if color == 0 then
-		if #ucis == 0 then return "d2d4" end
-		if #ucis == 1 and ucis[1] == "d2d4" then return "c2c4" end
-	else
-		if #ucis == 1 and ucis[1] == "d2d4" then return "d7d5" end
-		if #ucis == 2 and ucis[1] == "d2d4" and ucis[2] == "c2c4" then
-			for _, u in ipairs({ "e7e6", "c7c6", "d5c4" }) do
-				local m = moveFromUci(u, text)
-				if m and applyMove(text, m) then return u end
-			end
-		end
-	end
-	return nil
+local function ensurePool(fen, d)
+  local key = fen .. "|" .. d .. "|" .. cfg.Think
+  if pool and #pool > 0 and poolKey == key then return end
+  poolKey = key
+  pool = gather(fen, d, cfg.Think * 1000, os.clock() * 1000)
 end
 
-local ui = { rayfield = nil, status = nil, info = nil, autoToggle = nil, hintToggle = nil }
-
-function ui.setStatus(text)
-	if ui.status then
-		pcall(function() ui.status:Set({ Title = "Status", Content = text }) end)
-	else
-		print("[RoChess] " .. text)
-	end
+local function selectFromPool()
+  if not pool then return nil end
+  for _, c in ipairs(pool) do
+    if not failed[c.id] and not rejectedMoves[c.mv] and isUci(c.mv) then
+      return c.mv, c
+    end
+  end
+  return nil
 end
 
-function ui.setInfo(text)
-	if ui.info then
-		pcall(function() ui.info:Set({ Title = "Engine", Content = text }) end)
-	else
-		print("[RoChess] " .. text)
-	end
+-- ===== play =====
+local function sendSessionMove(uci, fen)
+  local app, session = getApp()
+  if not app or not session then computed = nil return end
+  local promoId = ({ q = 5, r = 4, b = 3, n = 2 })[uci:sub(5, 5)] or 0
+  local before = #(session.ucis or {})
+  local ok = pcall(function()
+    app.onBoardMove(uci:sub(1, 2), uci:sub(3, 4), promoId, false)
+  end)
+  if not ok then
+    computed = nil
+    rejectedMoves[uci] = true
+    if sentPick then failed[sentPick] = true end
+    status("Move rejected by game")
+    return
+  end
+  awaitingPly = before + 1
+  awaitingSince = os.clock()
+  sentUci = uci
+  status("Sent " .. uci)
 end
 
-local function sendSessionMove(s, move, uci)
-	local app = getApp()
-	local before = #(s.ucis or {})
-	local ok, err = pcall(function() return app.onBoardMove(move.from, move.to, move.promo or 0, false) end)
-	if not ok then
-		warn("[RoChess] onBoardMove error: " .. tostring(err))
-		return false
-	end
-	C.awaitingPly = before + 1
-	C.awaitingSince = os.clock()
-	print("[RoChess] sent " .. uci)
-	return true
+local function analyze(fen, d, myColor)
+  if not cfg.Autoplay and not cfg.Hints then return end
+  if lastFen ~= fen then
+    lastFen = fen
+    failed = {}
+    rejectedMoves = {}
+    stallRounds = 0
+    guiPending = nil
+  end
+  if computed == fen then return end
+
+  ensurePool(fen, d)
+
+  local mv, pick = selectFromPool()
+  if not mv then
+    stallRounds = stallRounds + 1
+    local empty = (not pool) or #pool == 0
+
+    if stallRounds >= 4 and allProvidersFailed() then
+      computed = fen
+      status("No playable moves here (game over?)")
+      return
+    end
+    if stallRounds >= 30 then
+      computed = fen
+      status("Engine unreachable · check network (Rescan to retry)")
+      return
+    end
+
+    if empty then
+      status("No answer in " .. cfg.Think .. "s · retrying")
+    else
+      status("All engine moves rejected · waiting")
+      handleAnalyzeFail(pool)
+    end
+    pool, poolKey = nil, nil
+    task.wait(empty and 0.8 or 3)
+    return
+  end
+
+  stallRounds = 0
+  computed = fen
+  sentPick = pick.id
+  status("Hint: " .. pick.name .. " · " .. mv .. " · " .. pick.eval .. (pick.pv ~= "" and (" | " .. pick.pv) or ""))
+
+  if cfg.Hints then drawHint(mv) end
+
+  if cfg.Autoplay then
+    if mode == "session" then
+      sendSessionMove(mv, fen)
+    elseif mode == "gui" then
+      if clickPlay(mv, fen) then
+        guiPending = { fen = fen, t = os.clock(), id = pick.id, mv = mv }
+        status("Sent " .. mv .. " (GUI)")
+      else
+        computed = nil
+        failed[pick.id] = true
+        rejectedMoves[mv] = true
+      end
+    end
+  end
 end
 
-local function ourTurnIn(s, fen)
-	local fenTurn = fen:match("^%S+%s+(%S+)")
-	if C.color and fenTurn then
-		return fenTurn == (C.color == 0 and "w" or "b")
-	end
-	if type(s.isMyTurn) ~= "function" then return false end
-	local ok, t = pcall(function() return s:isMyTurn() end)
-	local turn = ok and t == true
-	if turn and fenTurn then
-		C.color = fenTurn == "w" and 0 or 1
-	end
-	return turn
-end
+local function sessionTick()
+  local app, session = getApp()
+  if not app or not session then return end
 
-local function handleAnalyzeFail()
-	if poolExhausted() then
-		ui.setStatus("Engine moves rejected by game, waiting...")
-		C.cooldown = os.clock() + 5
-	else
-		warn("[RoChess] cloud analysis failed, retrying")
-		C.cooldown = os.clock() + 2.5
-		ui.setStatus("Cloud failed, retrying...")
-	end
-end
+  if awaitingPly then
+    local ok, ucis = pcall(function() return session.ucis or {} end)
+    ucis = ok and ucis or {}
+    if #ucis >= awaitingPly then
+      awaitingPly, awaitingSince, sentUci = nil, nil, nil
+      status("Confirmed · ply " .. #ucis)
+    elseif awaitingSince and os.clock() - awaitingSince > 8 then
+      awaitingPly, awaitingSince = nil, nil
+      computed = nil
+      if sentUci then rejectedMoves[sentUci] = true end
+      if sentPick then
+        failed[sentPick] = true
+        cooldowns[sentPick] = os.clock() * 1000 + 30000
+      end
+      sentUci = nil
+      status("Game ignored move · trying next")
+    else
+      status("Waiting for game…")
+    end
+    return
+  end
 
-local function sessionTick(s, fen, force)
-	if s.over then
-		C.computed = nil
-		clearHint()
-		ui.setStatus("Game over")
-		return
-	end
-	if C.awaitingPly then
-		local ucis = s.ucis or {}
-		if #ucis >= C.awaitingPly then
-			C.awaitingPly = nil
-			C.computed = nil
-		elseif os.clock() - C.awaitingSince > 6 then
-			warn("[RoChess] move confirm timeout")
-			if C.computed then C.failed[C.computed.uci] = true end
-			C.awaitingPly = nil
-			C.computed = nil
-			C.cooldown = os.clock() + 2
-		else
-			ui.setStatus((C.autoplay and "Autoplay ON" or "Hints ON") .. " | move sent...")
-			return
-		end
-	end
-	if not ourTurnIn(s, fen) then
-		C.computed = nil
-		if C.hintFor then clearHint() end
-		ui.setStatus((C.autoplay and "Autoplay ON" or (C.hints and "Hints ON" or "Idle")) .. " | waiting for opponent...")
-		return
-	end
-	if C.lastFen ~= fen then
-		C.failed = {}
-		C.lastFen = fen
-	end
-	if force then C.cooldown = 0 end
-	if C.cooldown > os.clock() then return end
-	if not (force or C.autoplay or C.hints) then return end
+  if not ourTurnIn(session) then return end
+  local fen = getLiveFen(session)
+  if not fen then return end
+  local mc = myColorOf(session)
 
-	if C.computed and C.computed.fen == fen then
-		maybeHint(C.computed.move)
-		if C.autoplay then
-			if sendSessionMove(s, C.computed.move, C.computed.uci) then return end
-			C.failed[C.computed.uci] = true
-			C.computed = nil
-			C.cooldown = os.clock() + 3
-		end
-		return
-	end
+  if cfg.Autoplay and computed ~= fen then
+    local bm = bookMove(fen, mc)
+    if bm and rejectedMoves[bm] then bm = nil end
+    if bm then
+      computed = fen
+      sentPick = "book"
+      sendSessionMove(bm, fen)
+      return
+    end
+  end
 
-	local text = fenToText(fen)
-	if not text then
-		C.cooldown = os.clock() + 1
-		return
-	end
-	local ourColor = C.color or 0
-
-	if C.autoplay then
-		local book = bookMove(text, s.ucis or {}, ourColor)
-		if book and not C.failed[book] then
-			local m = moveFromUci(book, text)
-			if m and applyMove(text, m) then
-				ui.setStatus("Opening book | instant")
-				if sendSessionMove(s, m, book) then return end
-				C.failed[book] = true
-				C.cooldown = os.clock() + 3
-			end
-		end
-	end
-
-	local ms = myClockMs(s) or 60000
-	ui.setStatus("Thinking | Stockfish d" .. tostring(pickDepth(s)) .. "...")
-	local best = analyze(fen, text, ourColor, C.failed, pickDepth(s), ms)
-	if not best then
-		handleAnalyzeFail()
-		return
-	end
-	C.computed = best
-	print("[RoChess] " .. best.source .. " best " .. best.uci .. " eval " .. evalText(best.eval))
-	ui.setInfo(best.source .. " | " .. best.uci .. " | eval " .. evalText(best.eval) .. lineText(best.line))
-	maybeHint(best.move)
-	if C.autoplay then
-		if sendSessionMove(s, best.move, best.uci) then return end
-		C.failed[best.uci] = true
-		C.computed = nil
-		C.cooldown = os.clock() + 3
-	end
-end
-
-local function enterGuiOur()
-	C.guiState = "our_turn"
-	C.expected = nil
-	C.pendingPos, C.pendingTicks = nil, 0
-end
-
-local function guiPositionChange(old, new)
-	if C.guiState == "confirm" then
-		local timedOut = os.clock() - C.confirmAt > 10
-		if C.expected and new == C.expected then
-			C.lastBoard = new
-			C.guiState = "wait"
-			if C.hintFor then clearHint() end
-			return
-		end
-		if not timedOut then
-			if C.pendingPos ~= new then
-				C.pendingPos = new
-				C.pendingTicks = 0
-				return
-			end
-			C.pendingTicks += 1
-			if C.pendingTicks < 3 then return end
-		end
-		C.lastBoard = new
-		C.pendingPos, C.pendingTicks = nil, 0
-		if C.expected then
-			C.ep = inferEp(C.expected, new, 1 - (C.color or 0))
-			C.failed = {}
-			enterGuiOur()
-		else
-			C.guiState = "wait"
-			if C.hintFor then clearHint() end
-		end
-		return
-	end
-	if C.guiState == "wait" then
-		C.ep = inferEp(old, new, 1 - (C.color or 0))
-		C.failed = {}
-		C.lastBoard = new
-		enterGuiOur()
-		return
-	end
-	C.ep = nil
-	C.computedG = nil
-	C.lastBoard = new
-	if C.hintFor then clearHint() end
-	C.guiState = "wait"
-end
-
-local function guiPlay(g)
-	if C.failed[g.uci] then
-		C.computedG = nil
-		return
-	end
-	print("[RoChess] playing " .. g.uci)
-	if playMoveGui(g.move) then
-		C.guiState = "confirm"
-		C.confirmAt = os.clock()
-		C.pendingPos, C.pendingTicks = nil, 0
-	else
-		C.failed[g.uci] = true
-		C.computedG = nil
-		C.cooldown = os.clock() + 1
-	end
-end
-
-local function guiOurTurn(text, force)
-	if not (force or C.autoplay or C.hints) then return end
-	if force then C.cooldown = 0 end
-	if C.cooldown > os.clock() then return end
-	if C.computedG and C.computedG.text == text then
-		maybeHint(C.computedG.move)
-		if C.autoplay then guiPlay(C.computedG) end
-		return
-	end
-	local turn = C.color or 0
-	ui.setStatus((C.autoplay and "Autoplay ON" or "Thinking") .. " | querying Stockfish...")
-	local fen = boardToFen(text, turn, C.ep)
-	local best = analyze(fen, text, turn, C.failed, Config.stockfishDepth, 600000)
-	if not best then
-		handleAnalyzeFail()
-		return
-	end
-	local expected = applyMove(text, best.move)
-	if not expected then
-		C.failed[best.uci] = true
-		C.cooldown = os.clock() + 1
-		return
-	end
-	C.computedG = { text = text, move = best.move, uci = best.uci, expected = expected }
-	print("[RoChess] " .. best.source .. " best " .. best.uci .. " eval " .. evalText(best.eval))
-	ui.setInfo(best.source .. " | " .. best.uci .. " | eval " .. evalText(best.eval) .. lineText(best.line))
-	maybeHint(best.move)
-	if C.autoplay then guiPlay(C.computedG) end
+  analyze(fen, cfg.Depth, mc)
 end
 
 local function guiTick()
-	local squares = getSquares()
-	if not squares then
-		if os.clock() - C.lastWarn > 5 then
-			C.lastWarn = os.clock()
-			warn("[RoChess] no Squares found under ChessUI")
-		end
-		return
-	end
-	local text = readSquaresText()
-	if not hasKings(text) then
-		if os.clock() - C.lastWarn > 5 then
-			C.lastWarn = os.clock()
-			local fr = squareFrame(30)
-			local kids = {}
-			if fr then
-				for _, d in ipairs(fr:GetChildren()) do kids[#kids + 1] = d.Name .. ":" .. d.ClassName end
-			end
-			warn("[RoChess] board unreadable (no kings) | S30=" .. (fr and "found" or "missing") .. " kids=[" .. table.concat(kids, ",") .. "]")
-		end
-		return
-	end
-	if C.lastBoard == "" then
-		if not C.color then resolveGuiColor(text) end
-		C.lastBoard = text
-		C.guiState = (C.color or 0) == 0 and "our_turn" or "wait"
-		return
-	end
-	if text ~= C.lastBoard then
-		guiPositionChange(C.lastBoard, text)
-	end
-	if C.guiState == "confirm" and os.clock() - C.confirmAt > 10 then
-		warn("[RoChess] move not registered, recomputing")
-		C.expected = nil
-		C.failed = {}
-		enterGuiOur()
-	end
-	if C.guiState == "our_turn" then
-		guiOurTurn(C.lastBoard, false)
-	end
+  local squares = findSquares()
+  if not squares then return end
+  local st = guiState()
+
+  if st == "confirm" then
+    local cf = findConfirm()
+    if cf and os.clock() - lastConfirmTap > 1.2 then
+      lastConfirmTap = os.clock()
+      tap(centerOf(cf)); task.wait(0.4)
+    end
+    return
+  end
+
+  if st ~= "turn" then
+    guiPending = nil
+    return
+  end
+
+  local pieces = readBoard(squares)
+  local myColor = detectGuiColor(squares)
+  local ep = inferEp(pieces)
+  local fen = boardToFen(pieces, ep, myColor == 1 and "w" or "b")
+  prevPieces = pieces
+
+  if guiPending then
+    if fen ~= guiPending.fen then
+      guiPending = nil
+    elseif os.clock() - guiPending.t > 2.5 then
+      local p = guiPending
+      guiPending = nil
+      computed = nil
+      failed[p.id] = true
+      if p.mv then rejectedMoves[p.mv] = true end
+      status("GUI move didn't register · retrying")
+      return
+    end
+  end
+
+  analyze(fen, cfg.Depth, myColor)
 end
 
-local function enterMode(mode)
-	if C.mode ~= mode then
-		C.mode = mode
-		C.computed, C.computedG, C.awaitingPly, C.lastFen = nil, nil, nil, nil
-		C.guiState, C.lastBoard, C.expected = "boot", "", nil
-		C.failed = {}
-		C.cooldown = 0
-		C.pool = nil
-	end
+-- ===== loop =====
+local function wipe()
+  computed, awaitingPly, awaitingSince, sentPick, sentUci = nil, nil, nil, nil, nil
+  pool, poolKey, lastFen, prevPieces = nil, nil, nil, nil
+  failed, cooldowns, netFails = {}, {}, {}
+  rejectedMoves = {}
+  stallRounds = 0
+  guiPending, lastConfirmTap = nil, 0
+end
+
+local function enterMode(m)
+  if mode == m then return end
+  mode = m
+  wipe()
+  clearHint()
+  status("Mode: " .. m)
 end
 
 local function tick()
-	local app = getApp()
-	local s = app and type(app.session) == "table" and app.session or nil
-	if s and tonumber(s.myColor) then
-		C.color = tonumber(s.myColor) == -1 and 1 or 0
-	end
-	local fen = s and getFen(s)
-	if s and fen and app and type(app.onBoardMove) == "function" then
-		enterMode("session")
-		sessionTick(s, fen, false)
-		return
-	end
-	if getSquares() then
-		enterMode("gui")
-		guiTick()
-		return
-	end
-	enterMode("none")
-	if os.clock() - C.lastWarn > 5 then
-		C.lastWarn = os.clock()
-		warn("[RoChess] waiting for a match | App=" .. tostring(app ~= nil) .. " session=" .. tostring(s ~= nil) .. " ChessUI=" .. tostring(playerGui:FindFirstChild("ChessUI") ~= nil))
-	end
+  local app, session = getApp()
+  if app and session then
+    enterMode("session")
+    if awaitingPly or cfg.Autoplay or cfg.Hints then sessionTick() end
+  elseif cfg.Autoplay or cfg.Hints then
+    enterMode("gui")
+    guiTick()
+  end
 end
 
-local function mainLoop()
-	while C.running do
-		task.wait(0.3)
-		local ok, err = pcall(tick)
-		if not ok then warn("[RoChess] loop error: " .. tostring(err)) end
-	end
+task.spawn(function()
+  while alive do
+    local ok, err = pcall(tick)
+    if not ok then status("Error: " .. tostring(err)) end
+    task.wait(0.35)
+  end
+end)
+
+-- ===== UI =====
+local function setAutoplay(v)
+  cfg.Autoplay = v
+  computed, awaitingPly, sentPick, guiPending = nil, nil, nil, nil
+  status(v and "Autoplay ON" or "Autoplay OFF")
 end
 
-local function redrawHint()
-	local m = C.computed and C.computed.move or (C.computedG and C.computedG.move)
-	if m then drawHint(m) end
+local function setHints(v)
+  cfg.Hints = v
+  if v then computed = nil else clearHint() end
+  status(v and "Hints ON (drawing by itself)" or "Hints OFF")
 end
 
-local function dump()
-	local app = getApp()
-	local s = getSession()
-	local squares = getSquares()
-	local fr = squares and squares:FindFirstChild("S30")
-	local kids = {}
-	if fr then
-		for _, d in ipairs(fr:GetChildren()) do kids[#kids + 1] = d.Name .. ":" .. d.ClassName end
-	end
-	local poolInfo = C.pool and (#C.pool.list .. " candidates") or "none"
-	warn("DUMP App=" .. tostring(app ~= nil) .. " session=" .. tostring(s ~= nil)
-		.. " over=" .. tostring(s and s.over) .. " squares=" .. tostring(squares ~= nil)
-		.. " color=" .. tostring(C.color) .. " pool=" .. poolInfo .. " S30=[" .. table.concat(kids, ",") .. "]")
-end
+local togAutoplay, togHints = nil, nil
+local okUI, errUI = pcall(function()
+  if not Rayfield then error("Rayfield not loaded") end
+  local function try(fn, label)
+    local ok, r = pcall(fn)
+    if not ok then warn("[RoChess] UI " .. label .. ": " .. tostring(r)) end
+    if ok then return r end
+    return nil
+  end
 
-local function rescan()
-	Squares = nil
-	C.computed, C.computedG, C.awaitingPly, C.lastFen = nil, nil, nil, nil
-	C.lastBoard, C.expected, C.guiState, C.ep = "", nil, "boot", nil
-	C.failed = {}
-	C.cooldown = 0
-	C.pool = nil
-	C.mode = "boot"
-	clearHint()
-	ui.setStatus("Rescanning...")
-end
+  local Window = Rayfield:CreateWindow({
+    Name = "RoChess Engine v14",
+    LoadingTitle = "RoChess",
+    LoadingSubtitle = "unified · best-at-every-step",
+    ConfigurationSaving = { Enabled = false },
+    KeySystem = false,
+  })
 
-local function requestHintNow()
-	local s = getSession()
-	local fen = s and getFen(s)
-	if s and fen and type(getApp().onBoardMove) == "function" then
-		if s.over then return end
-		if not ourTurnIn(s, fen) then
-			ui.setStatus("Not your turn")
-			return
-		end
-		sessionTick(s, fen, true)
-		return
-	end
-	if C.guiState ~= "our_turn" then
-		ui.setStatus("Not your turn")
-		return
-	end
-	guiOurTurn(C.lastBoard, true)
-end
+  local EngineTab = try(function() return Window:CreateTab("Engine", 4483362458) end, "tab")
+  if not EngineTab then error("engine tab failed") end
+
+  statusLabel = try(function() return EngineTab:AddLabel("Ready") end, "status")
+  if not statusLabel then
+    statusLabel = try(function() return EngineTab:AddParagraph("Ready", "") end, "status2")
+  end
+
+  togAutoplay = try(function()
+    return EngineTab:AddToggle({
+      Name = "Autoplay",
+      CurrentValue = cfg.Autoplay,
+      Flag = "Autoplay",
+      Callback = function(v) setAutoplay(v) end,
+    })
+  end, "autoplay")
+
+  togHints = try(function()
+    return EngineTab:AddToggle({
+      Name = "Hints (auto-draw)",
+      CurrentValue = cfg.Hints,
+      Flag = "Hints",
+      Callback = function(v) setHints(v) end,
+    })
+  end, "hints")
+
+  try(function()
+    EngineTab:AddSlider({
+      Name = "Think (s)",
+      Range = { 1, 4 },
+      Increment = 1,
+      Suffix = "s",
+      CurrentValue = cfg.Think,
+      Flag = "Think",
+      Callback = function(v)
+        cfg.Think = math.clamp(math.floor(v + 0.5), 1, 4)
+        pool, poolKey = nil, nil
+        status("Think: " .. cfg.Think .. "s")
+      end,
+    })
+  end, "think slider")
+
+  try(function()
+    EngineTab:AddSlider({
+      Name = "Depth",
+      Range = { 1, 15 },
+      Increment = 1,
+      Suffix = "d",
+      CurrentValue = cfg.Depth,
+      Flag = "Depth",
+      Callback = function(v)
+        cfg.Depth = math.floor(v)
+        pool, poolKey = nil, nil
+        status("Depth: " .. cfg.Depth)
+      end,
+    })
+  end, "depth slider")
+
+  try(function()
+    EngineTab:AddButton({
+      Name = "Hint Now",
+      Callback = function()
+        computed = nil
+        status("Re-analyzing…")
+      end,
+    })
+  end, "hint button")
+
+  try(function()
+    EngineTab:AddButton({
+      Name = "Rescan",
+      Callback = function()
+        local f = lastFen
+        wipe()
+        clearHint()
+        status("Rescanned" .. (f and ("\n" .. fenToText(f)) or ""))
+      end,
+    })
+  end, "rescan button")
+
+  try(function()
+    EngineTab:AddButton({
+      Name = "Unload",
+      Callback = function()
+        alive = false
+        clearHint()
+        pcall(function() Rayfield:Destroy() end)
+      end,
+    })
+  end, "unload button")
+
+  local SettingsTab = try(function() return Window:CreateTab("Settings", 4483362458) end, "settings tab")
+  if SettingsTab then
+    try(function() SettingsTab:AddLabel("Hooks: api.hooks.readPiece / imageMap") end, "hooks label")
+    try(function()
+      SettingsTab:AddInput({
+        Name = "My color (1 white / -1 black)",
+        Placeholder = "auto-detect",
+        Callback = function(v)
+          local n = tonumber(v)
+          if n == 1 or n == -1 then
+            Config.myColor = n
+            status("Color forced: " .. n)
+          end
+        end,
+      })
+    end, "color input")
+  end
+end)
+if not okUI then warn("[RoChess] UI: " .. tostring(errUI)) end
+
+UserInputService.InputBegan:Connect(function(input, gpe)
+  if gpe then return end
+  if input.KeyCode == Enum.KeyCode.F4 then
+    setAutoplay(not cfg.Autoplay)
+    if togAutoplay then pcall(function() togAutoplay:Set(cfg.Autoplay) end) end
+  elseif input.KeyCode == Enum.KeyCode.F5 then
+    setHints(not cfg.Hints)
+    if togHints then pcall(function() togHints:Set(cfg.Hints) end) end
+  end
+end)
 
 local api = {
-	config = Config,
-	stop = function()
-		C.running = false
-		for _, conn in ipairs(C.connections) do pcall(function() conn:Disconnect() end) end
-		clearHint()
-		if ui.rayfield then pcall(function() ui.rayfield:Destroy() end) end
-		shared.Rochess = nil
-		getgenv().Rochess = nil
-	end,
-	toggleAutoplay = function()
-		C.autoplay = not C.autoplay
-		if ui.autoToggle then pcall(function() ui.autoToggle:Set(C.autoplay) end) end
-		print("[RoChess] autoplay " .. (C.autoplay and "ON" or "OFF"))
-	end,
-	toggleHints = function()
-		C.hints = not C.hints
-		if C.hints then redrawHint() else clearHint() end
-		if ui.hintToggle then pcall(function() ui.hintToggle:Set(C.hints) end) end
-		print("[RoChess] hints " .. (C.hints and "ON" or "OFF"))
-	end,
-	hint = requestHintNow,
-	rescan = rescan,
-	dump = dump,
+  onBoardMove = function(from, to, promo, extra)
+    local app = getApp()
+    if app then return app.onBoardMove(from, to, promo or 0, extra or false) end
+  end,
+  config = cfg,
+  hooks = Config,
+  status = status,
+  unload = function()
+    alive = false
+    clearHint()
+    if Rayfield then pcall(function() Rayfield:Destroy() end) end
+  end,
 }
-
-local function mountUi()
-	local ok, rayfield = pcall(function()
-		return loadstring(fetchText("https://sirius.menu/rayfield") or "return nil")()
-	end)
-	if not ok or not rayfield then
-		warn("[RoChess] Rayfield failed to load: " .. tostring(rayfield))
-		return
-	end
-	ui.rayfield = rayfield
-	local function safe(fn, ...)
-		local ok2, res = pcall(fn, ...)
-		if not ok2 then warn("[RoChess] ui: " .. tostring(res)) end
-		return res
-	end
-	local window = safe(rayfield.CreateWindow, rayfield, {
-		Name = "RoChess - Stockfish Bot",
-		LoadingTitle = "RoChess",
-		LoadingSubtitle = "Unified engine pipeline",
-		ConfigurationSaving = { Enabled = false },
-		KeySystem = false,
-	})
-	if not window then return end
-	local tab = safe(window.CreateTab, window, "Engine", "brain")
-	if not tab then return end
-	ui.status = safe(tab.CreateParagraph, tab, { Title = "Status", Content = "Loading..." })
-	ui.info = safe(tab.CreateParagraph, tab, { Title = "Engine", Content = "-" })
-	ui.autoToggle = safe(tab.CreateToggle, tab, {
-		Name = "Autoplay (F4)",
-		CurrentValue = Config.autoplay,
-		Callback = function(v) C.autoplay = v end,
-	})
-	ui.hintToggle = safe(tab.CreateToggle, tab, {
-		Name = "Hints (F5)",
-		CurrentValue = Config.hints,
-		Callback = function(v)
-			C.hints = v
-			if v then redrawHint() else clearHint() end
-		end,
-	})
-	safe(tab.CreateSlider, tab, {
-		Name = "Strength (5-15)",
-		Range = { 5, 15 },
-		Increment = 1,
-		CurrentValue = Config.stockfishDepth,
-		Callback = function(v)
-			Config.stockfishDepth = v
-			C.computed, C.computedG, C.pool = nil, nil, nil
-		end,
-	})
-	safe(tab.CreateButton, tab, { Name = "Hint Now", Callback = requestHintNow })
-	safe(tab.CreateButton, tab, { Name = "Rescan", Callback = rescan })
-	safe(tab.CreateButton, tab, { Name = "Unload", Callback = api.stop })
-	safe(rayfield.Notify, rayfield, {
-		Title = "RoChess",
-		Content = "Loaded - unified pipeline ready",
-		Duration = 4,
-	})
-end
-
-local function initialize()
-	mountUi()
-	C.connections[#C.connections + 1] = uis.InputBegan:Connect(function(input, processed)
-		if processed then return end
-		if input.KeyCode == Config.toggleKey then api.toggleAutoplay()
-		elseif input.KeyCode == Config.hintKey then api.toggleHints() end
-	end)
-	shared.Rochess = api
-	getgenv().Rochess = api
-	print("[RoChess] loaded | API: getgenv().Rochess")
-	task.spawn(mainLoop)
-end
-
-xpcall(initialize, function(err)
-	warn("[RoChess] init error: " .. tostring(err))
-	warn(debug.traceback())
-end)
+pcall(function() shared.Rochess = api end)
+pcall(function() getgenv().Rochess = api end)
+status("Ready · Think " .. cfg.Think .. "s")
