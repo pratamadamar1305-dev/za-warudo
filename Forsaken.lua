@@ -2916,6 +2916,7 @@ local function openGenerator(gen)
 		return false
 	end
 	genState.phase = "solving"
+	genState.lastError = "-"
 	applyPuzzleVisibility()
 	return true
 end
@@ -2947,6 +2948,7 @@ local function workGenerator(gen)
 	if not openGenerator(gen) then
 		genState.phase = "idle"
 		genState.current = nil
+		genState.active = false
 		return false
 	end
 	local deadline = tick() + 90
@@ -3010,9 +3012,10 @@ local genBusy = false
 local lastGenHookTick = 0
 
 -- "Open the generator I am standing at / nearest, then solve it."
+local genRetryAt = {} -- generator Model -> tick() before which we won't retry it
 connections.genautoopen = RunService.Heartbeat:Connect(function()
 	if not (Config.GenAutoOpen or Config.GenAutoFarm) then return end
-	if genBusy or genState.active then return end
+	if genBusy then return end
 	if isKiller(LocalPlayer, LocalPlayer.Character) then return end -- killers can't repair
 	if not getHRP() then return end
 	if not puzzleGuiOpen() then
@@ -3020,8 +3023,10 @@ connections.genautoopen = RunService.Heartbeat:Connect(function()
 	end
 	-- Prefer a generator whose minigame we are willing to solve; skip Noli's fakes.
 	local entry
+	local now = tick()
 	for _, candidate in ipairs(listGenerators()) do
-		if not candidate.fake then
+		local coolingDown = genRetryAt[candidate.obj] and now < genRetryAt[candidate.obj]
+		if not candidate.fake and not coolingDown then
 			local kind = generatorPuzzleType(candidate.obj)
 			if not kind or puzzleTypeEnabled(kind) then
 				entry = candidate
@@ -3039,7 +3044,19 @@ connections.genautoopen = RunService.Heartbeat:Connect(function()
 	end
 	genBusy = true
 	task.spawn(function()
-		pcall(function() workGenerator(entry.obj) end)
+		local ok, err = pcall(function() return workGenerator(entry.obj) end)
+		-- Always clear the run state, whatever happened inside, so the next
+		-- generator can be picked up. (Previously an error or any early return
+		-- left genState.active = true and auto-open never ran again.)
+		genState.active = false
+		genState.current = nil
+		genState.phase = "idle"
+		if not ok then
+			genState.lastError = "generator run errored: " .. tostring(err)
+			warn("[D Hub] " .. genState.lastError)
+		end
+		local okRun = ok and err
+		if not okRun then genRetryAt[entry.obj] = tick() + 4 end
 		genBusy = false
 	end)
 end)
