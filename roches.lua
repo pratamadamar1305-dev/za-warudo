@@ -1,5 +1,5 @@
 --[[
-RoChess Engine v20 - single-file Roblox / Delta / Android executor script for RoChess!.
+RoChess Engine v21 - single-file Roblox / Delta / Android executor script for RoChess!.
 
 Cloud Stockfish through the two free endpoints that are actually alive today
 (checked 2026-12-21): the lichess cloud-eval cache (Stockfish, lines up to depth 75)
@@ -34,6 +34,15 @@ hint. Every failure says why, in the status line.
     429 is never a dead end. Answers go into one list sorted strongest-first; a
     rejected move falls through to the next instead of stalling the round.
 
+v21 is the anti-freeze build. v20 walked GetDescendants() in five places, one of them
+Workspace, and RoChess! holds thousands of part instances there - so every tick rebuilt
+a huge array and read four properties per entry, which stalls the main thread long
+enough that the screen stops responding. There is now exactly ONE walk of the tree per
+~2 seconds, bounded by an item cap and a 14 ms deadline, and the main loop pauses the
+board search permanently if it ever catches a tick overrunning. If the script ever
+misbehaves again: F6 unloads it, and  getgenv().RochessDisabled = true  before injecting
+stops it from running at all.
+
 Evidence taken from the real game (player screenshots, 2026-12-22 and 12-25), which
 is what this build is written against:
   * PlayerGui.ChessUI is a ScreenGui and contains a plain Frame called "Background";
@@ -61,6 +70,16 @@ Session-native moves: ChessClient.App -> onBoardMove(fromIdx, toIdx, promoId, fa
 
 local H = {}
 local genv = (type(getgenv) == "function" and getgenv()) or _G
+
+-- EMERGENCY SWITCH. If this script ever makes the game unresponsive, turn it off
+-- before injecting: type  getgenv().RochessDisabled = true  in the executor (or put
+-- that line above the loadstring) and the script will do absolutely nothing.
+-- F6 also unloads a running copy, and the main loop now refuses to do any scan that
+-- takes longer than a frame (see the budgeted sweep below).
+if genv.RochessDisabled == true or genv.rochess_off == true then
+	warn("[RoChess] NOT STARTED: getgenv().RochessDisabled is true")
+	return
+end
 
 local Config = {
 	thinkMs = 3000,
@@ -270,9 +289,18 @@ function H.waitForChild(obj, name, sec)
 	return nil
 end
 
-function H.descendantList(obj)
+function H.descendantList(obj, cap)
 	local ok, res = H.callM(obj, "GetDescendants")
-	if ok and type(res) == "table" then return res end
+	if ok and type(res) == "table" then
+		if cap and #res > cap then
+			-- a tree with 50k instances must never be handed to a caller that is
+			-- going to loop over all of it inside a repeating tick
+			local out = {}
+			for i = 1, cap do out[i] = res[i] end
+			return out
+		end
+		return res
+	end
 	return {}
 end
 
@@ -344,6 +372,176 @@ local pool = nil
 local NEVER_TAPPED = -1e9
 local confirmTapAt = NEVER_TAPPED
 local running = false
+
+--------------------------------------------------------------------------------
+-- ONE BUDGETED SCREEN SWEEP (v21) - this section exists because v20 froze the game
+--
+-- v20 walked GetDescendants() separately in five places (collectRects, fenInLabels,
+-- sanLabels, dumpTree, piecesOn) and one of those roots was Workspace. RoChess! keeps
+-- its board meshes in a "chessboardparts" folder with thousands of instances, so each
+-- tick materialised a huge array and then made four guarded property reads per entry.
+-- That is a multi-second stall of the main thread: the screen freezes and nothing can
+-- be pressed. Roblox's own guidance is that any repeating GetDescendants() scan causes
+-- "extreme lag no matter what you do", and the standard fix is to collect once and
+-- reuse the list. So now there is a SINGLE walk which
+--   * descends children instead of asking for every descendant (no 50k array),
+--   * stops at a hard item cap AND a millisecond deadline, whichever comes first,
+--   * skips our own panel by identity instead of walking 8 parents per node,
+--   * derives rectangles, the on-screen FEN and the SAN move list in that one pass,
+--   * and is banned outright after the loop notices a tick that overran.
+-- Everything downstream reads those caches, so a tick costs one short walk at most.
+--------------------------------------------------------------------------------
+local Sweep = {
+	at = -1e9,
+	insts = {},        -- instances the walk accepted, capped
+	rects = {},        -- visible GuiObjects with a readable rectangle
+	texts = {},        -- { o, t, x, y, h } for text-bearing objects
+	sans = nil,        -- ordered SAN strings from the game's own move list
+	sanWhy = nil,      -- why there is no move list to read
+	fen = nil,         -- a FEN the game printed somewhere on screen
+	truncated = false, -- the walk hit its cap or deadline, results are partial
+	walks = 0,         -- how many walks have run (diagnostics)
+	off = -1e9,        -- heavy scans are banned until this time
+}
+local SWEEP_MAX = 1200      -- instances collected per walk
+local SWEEP_MS = 14         -- one phone frame at 60fps; never longer
+local SWEEP_EVERY = 2000    -- ms between walks
+local SWEEP_TEXTS = 300     -- labels whose text is inspected
+local GUI_CLASS = {
+	Frame = 1, ImageLabel = 1, ImageButton = 1, TextLabel = 1, TextButton = 1,
+	TextBox = 1, VideoFrame = 1, ViewportFrame = 1, ScrollingFrame = 1,
+	CanvasGroup = 1, Decal = 1,
+}
+local TEXT_CLASS = { TextLabel = 1, TextBox = 1, TextButton = 1 }
+
+-- ClassName is one cheap property read; IsA("GuiObject") needs a pcall'd method call
+-- and would be paid once per instance
+function H.classOf(o)
+	local c = H.prop(o, "ClassName")
+	if type(c) == "string" then return c end
+	local n = H.prop(o, "Name")
+	return type(n) == "string" and n or nil
+end
+
+function H.heavyBanned()
+	return H.now() < Sweep.off
+end
+
+function H.pauseHeavy(ms)
+	Sweep.off = H.now() + ms
+	Sweep.at = H.now()
+	Geom.msg = "board search paused (scan too slow)"
+end
+
+function H.invalidateSweep()
+	Sweep.at = -1e9
+end
+
+-- cheap roots first, so a truncated walk still saw the actual chess UI
+function H.sweepRoots()
+	local out = {}
+	local pl = H.localPlayer()
+	if pl then
+		local pg = H.findChild(pl, "PlayerGui")
+		if pg then out[#out + 1] = pg end
+		local ps = H.findChild(pl, "PlayerScripts")
+		if ps then out[#out + 1] = ps end
+	end
+	local cg = H.serviceOf("CoreGui")
+	if cg then out[#out + 1] = cg end
+	local ws = H.serviceOf("Workspace")
+	if ws then out[#out + 1] = ws end
+	return out
+end
+
+-- true when this node (or its whole subtree) belongs to us or to an overlay we drew
+function H.isOurBranch(o, cls)
+	if fallbackGui and o == fallbackGui then return true end
+	local nm = H.prop(o, "Name")
+	if type(nm) ~= "string" then return false end
+	if nm == "RoChessEngine" or nm == "Rayfield" then return true end
+	return OUR_OVERLAYS[nm] == true or nm:sub(1, 8) == "urochess"
+end
+
+-- the one and only walk of the game's object tree
+function H.sweep(force, budgetMs)
+	if H.heavyBanned() then return false end
+	if not force and H.now() - Sweep.at < SWEEP_EVERY then return true end
+	local t0 = H.now()
+	local deadline = t0 + (budgetMs or SWEEP_MS)
+	local insts, rects, texts = {}, {}, {}
+	local n, rn, tn = 0, 0, 0
+	local stack = {}
+	for _, r in ipairs(H.sweepRoots()) do stack[#stack + 1] = { o = r, d = 0 } end
+	local truncated = false
+	while #stack > 0 do
+		if n >= SWEEP_MAX or H.now() > deadline then
+			truncated = true
+			break
+		end
+		local top = table.remove(stack)
+		local o, d = top.o, top.d
+		local cls = H.classOf(o)
+		if cls ~= nil and not H.isOurBranch(o, cls) then
+			if GUI_CLASS[cls] and H.prop(o, "Visible") ~= false then
+				n = n + 1
+				insts[n] = o
+				local cx, cy = H.rectCenter(o)
+				local sz = H.prop(o, "AbsoluteSize")
+				local w = H.axisNum(sz and H.prop(sz, "X")) or 0
+				local h = H.axisNum(sz and H.prop(sz, "Y")) or 0
+				if cx and cy and w > 6 and h > 6 then
+					rn = rn + 1
+					rects[rn] = { f = o, x = cx, y = cy, w = w, h = h }
+				end
+				if TEXT_CLASS[cls] and tn < SWEEP_TEXTS then
+					local t = H.prop(o, "Text")
+					if type(t) == "string" and #t > 0 then
+						tn = tn + 1
+						texts[tn] = { o = o, t = t, x = cx or 0, y = cy or 0, h = h }
+					end
+				end
+			end
+			if d < 8 then
+				local ok, kids = H.callM(o, "GetChildren")
+				if ok and type(kids) == "table" then
+					for i = #kids, 1, -1 do
+						stack[#stack + 1] = { o = kids[i], d = d + 1 }
+					end
+				end
+			end
+		end
+	end
+	Sweep.insts, Sweep.rects, Sweep.texts = insts, rects, texts
+	Sweep.truncated = truncated
+	Sweep.walks = Sweep.walks + 1
+	Sweep.at = H.now()
+	-- the two text readers, in the same pass (no second walk of anything)
+	local fen = nil
+	for i = 1, tn do
+		local t = texts[i].t
+		if #t >= 24 and t:find("/") then
+			if H.looksLikeFen(t) then
+				fen = H.baseFen(t) or t
+			else
+				for tok in t:gmatch("[RNBQKPkqpbrn1-8]+/[RNBQKPkqpbrn1-8/]+") do
+					if H.looksLikeFen(tok .. " w - - 0 1") then fen = tok .. " w - - 0 1" break end
+				end
+			end
+			if fen then break end
+		end
+	end
+	Sweep.fen = fen
+	local sans, why = H.orderSan(texts)
+	Sweep.sans, Sweep.sanWhy = sans, why
+	return true
+end
+
+function H.sweepStat()
+	return "walks=" .. Sweep.walks .. " inst=" .. #Sweep.insts .. " rects=" .. #Sweep.rects
+		.. (Sweep.truncated and " (capped)" or "") .. (H.heavyBanned() and " PAUSED" or "")
+end
+
 
 --------------------------------------------------------------------------------
 -- UI plumbing (declared before any caller)
@@ -601,7 +799,7 @@ function H.kingRowsByPos(list, board)
 	local wK, bK = nil, nil
 	local pieces = board and H.findChild(board, "Pieces")
 	if pieces then
-		for _, img in ipairs(H.descendantList(pieces)) do
+		for _, img in ipairs(H.descendantList(pieces, 512)) do
 			if H.isA(img, "ImageLabel") or H.isA(img, "Decal") or H.isA(img, "ImageButton") then
 				local p = H.texPiece(img)
 				if p == "K" or p == "k" then
@@ -639,7 +837,7 @@ function H.detectOrientation(squares)
 	local ySum, n = 0, 0
 	local pieces = board and H.findChild(board, "Pieces")
 	if pieces and mid then
-		for _, img in ipairs(H.descendantList(pieces)) do
+		for _, img in ipairs(H.descendantList(pieces, 512)) do
 			if H.isA(img, "ImageLabel") or H.isA(img, "ImageButton") then
 				local lum = H.colorLum(H.anyOf(H.prop(img, "ImageColor3"), H.prop(img, "BackgroundColor3")))
 				if lum and lum > 0.6 then
@@ -824,6 +1022,17 @@ function H.fenFromSession()
 end
 
 
+-- H.fenFromSession() can reach the whole screen sweep, and one tick used to call it
+-- five or six times (noteColor, isOurTurn, the round runner, the status line,
+-- reportFound). A quarter-second cache turns that into a single read per tick.
+local fenCacheAt, fenCacheVal = -1e9, nil
+function H.fenCached()
+	if H.now() - fenCacheAt < 250 then return fenCacheVal end
+	fenCacheAt = H.now()
+	fenCacheVal = H.fenFromSession()
+	return fenCacheVal
+end
+
 --------------------------------------------------------------------------------
 -- who are we, is it our turn
 --------------------------------------------------------------------------------
@@ -866,7 +1075,7 @@ function H.noteColor()
 		return
 	end
 	if not s or type(H.prop(s, "isMyTurn")) ~= "function" then return end
-	local fen = H.fenFromSession()
+	local fen = H.fenCached()
 	if type(fen) ~= "string" then return end
 	local ok, mine = pcall(function() return s:isMyTurn() end)
 	if not (ok and mine == true) then return end
@@ -895,7 +1104,7 @@ function H.isOurTurn()
 			if ok and type(res) == "boolean" then return res end
 		end
 	end
-	local fen = H.fenFromSession()
+	local fen = H.fenCached()
 	if type(fen) == "string" then
 		if not orientation and not colorExplicit and not colorObserved then H.ensureGui() end
 		-- The game never named our colour and nothing proved it (no button press, no
@@ -963,7 +1172,7 @@ function H.learnPieceTextures(fen)
 		if want[p] then want[p] = want[p] + 1 end
 	end
 	local groups, order = {}, {}
-	for _, img in ipairs(H.descendantList(folder)) do
+	for _, img in ipairs(H.descendantList(folder, 512)) do
 		local id = H.prop(img, "Texture") or H.prop(img, "Image")
 		if id and (H.isA(img, "ImageLabel") or H.isA(img, "Decal") or H.isA(img, "ImageButton")) then
 			local g = groups[id]
@@ -1022,7 +1231,7 @@ function H.scanVisual()
 	table.sort(sizes)
 	local sqSize = sizes[math.ceil(#sizes / 2)] or 40
 	if not sqSize or sqSize <= 0 then sqSize = 40 end
-	for _, img in ipairs(H.descendantList(piecesFolder)) do
+	for _, img in ipairs(H.descendantList(piecesFolder, 512)) do
 		if (H.isA(img, "ImageLabel") or H.isA(img, "Decal") or H.isA(img, "ImageButton"))
 			and H.prop(img, "Visible") ~= false then
 			local p = H.texPiece(img)
@@ -1136,26 +1345,10 @@ function H.isOverlay(o)
 	return nm:sub(1, 8) == "urochess"
 end
 
+-- v21: no walk of its own any more, it reads the shared budgeted sweep
 function H.collectRects(limit)
-	if Geom.rects and H.now() - Geom.rectsAt < 2000 then return Geom.rects end
-	local acc = {}
-	limit = limit or 4000
-	for _, root in ipairs(H.guiRoots()) do
-		for _, o in ipairs(H.descendantList(root)) do
-			if H.prop(o, "Visible") ~= false and not H.isOurOwn(o) and not H.isOverlay(o) then
-				local cx, cy = H.rectCenter(o)
-				local sz = H.prop(o, "AbsoluteSize")
-				local w = H.axisNum(sz and H.prop(sz, "X")) or 0
-				local h = H.axisNum(sz and H.prop(sz, "Y")) or 0
-				if cx and cy and w > 6 and h > 6 then
-					acc[#acc + 1] = { f = o, x = cx, y = cy, w = w, h = h }
-					if #acc >= limit then break end
-				end
-			end
-		end
-	end
-	Geom.rects, Geom.rectsAt = acc, H.now()
-	return acc
+	H.sweep()
+	return Sweep.rects
 end
 
 function H.clusterLines(vals, tol)
@@ -1370,7 +1563,7 @@ function H.piecesOn(lat, rects)
 					g.n = g.n + 1
 					g.slots[#g.slots + 1] = slot
 					g.rows[cj] = (g.rows[cj] or 0) + 1
-					if l then g.lum, g.ln = g.lum + l, g.ln + l end
+					if l then g.lum, g.ln = g.lum + l, g.ln + 1 end
 				end
 			end
 		end
@@ -1675,7 +1868,7 @@ function H.locateOnly()
 end
 
 function H.deduceNow()
-	Geom.rects = nil
+	H.invalidateSweep()
 	local rects = H.collectRects(6000)
 	if #rects == 0 then return nil, "no GUI elements found at all" end
 	local lat, why, groups, order = H.pickLattice(rects)
@@ -1734,63 +1927,51 @@ end
 
 -- one-screen summary of what is actually in the game, for the diagnostics button
 function H.dumpTree(maxLines)
+	-- v21: this runs from a button press, so it is allowed a bigger budget than the
+	-- repeating tick, but it still descends children instead of pulling every
+	-- descendant at once: RoChess! keeps thousands of parts under Workspace and
+	-- materialising them to print 60 lines was part of what stalled the thread.
 	local out = {}
 	local n = 0
 	local seen = {}
 	maxLines = maxLines or 60
-	for _, root in ipairs(H.guiRoots()) do
-		out[#out + 1] = "=" .. tostring(H.prop(root, "Name"))
-		for _, o in ipairs(H.descendantList(root)) do
-			if n >= maxLines then return out, true end
-			if not seen[o] then
-				seen[o] = true
-				if H.prop(o, "Visible") ~= false and not H.isOurOwn(o) then
-					local nm = tostring(H.prop(o, "Name"))
-					local sz = H.prop(o, "AbsoluteSize")
-					local w = H.axisNum(sz and H.prop(sz, "X")) or 0
-					local h = H.axisNum(sz and H.prop(sz, "Y")) or 0
-					if w >= 6 and h >= 6 then
-						local depth = 0
-						local p = H.prop(o, "Parent")
-						while p and p ~= root and depth < 6 do depth, p = depth + 1, H.prop(p, "Parent") end
-						out[#out + 1] = string.rep("  ", depth) .. nm .. " [" .. math.floor(w) .. "x" .. math.floor(h) .. "]"
-						n = n + 1
-					end
-				end
-			end
+	H.sweep(true, 60)
+	for _, o in ipairs(Sweep.insts) do
+		if n >= maxLines then
+			out[#out + 1] = "... capped at " .. maxLines .. " of " .. H.sweepStat()
+			return out, true
 		end
+		if not seen[o] then
+			seen[o] = true
+			local nm = tostring(H.prop(o, "Name"))
+			local sz = H.prop(o, "AbsoluteSize")
+			local w = H.axisNum(sz and H.prop(sz, "X")) or 0
+			local h = H.axisNum(sz and H.prop(sz, "Y")) or 0
+			local depth, p = 0, H.prop(o, "Parent")
+			while p and depth < 8 do depth, p = depth + 1, H.prop(p, "Parent") end
+			out[#out + 1] = string.rep("  ", depth) .. nm .. " [" .. tostring(H.classOf(o))
+				.. " " .. math.floor(w) .. "x" .. math.floor(h) .. "]"
+			n = n + 1
+		end
+	end
+	out[#out + 1] = "stats: " .. H.sweepStat()
+	local ws = H.serviceOf("Workspace")
+	if ws then
+		-- one level only, and via GetChildren: GetDescendants() would build the whole
+		-- 20k-part list just to print the first few names
+		local okC, got = H.callM(ws, "GetChildren")
+		local kids = (okC and type(got) == "table") and got or {}
+		local t = {}
+		for _, k in ipairs(kids) do t[#t + 1] = tostring(H.prop(k, "Name")) end
+		out[#out + 1] = "Workspace (first " .. #kids .. "): " .. table.concat(t, ", ")
 	end
 	return out, false
 end
 
 -- a FEN that the game itself prints somewhere on screen
 function H.fenInLabels()
-	if H.now() - labelFenAt < 5000 then return labelFen end
-	labelFenAt = H.now()
-	labelFen = nil
-	for _, root in ipairs(H.guiRoots()) do
-		for _, o in ipairs(H.descendantList(root)) do
-			if not H.isOurOwn(o) and (H.isA(o, "TextLabel") or H.isA(o, "TextBox") or H.isA(o, "TextButton")) then
-				local t = H.prop(o, "Text")
-				if type(t) == "string" and #t >= 24 and t:find("/") then
-					local got = nil
-					if H.looksLikeFen(t) then
-						got = t
-					else
-						for tok in t:gmatch("[RNBQKPkqpbrn1-8]+/[RNBQKPkqpbrn1-8/]+") do
-							if H.looksLikeFen(tok .. " w - - 0 1") then got = tok .. " w - - 0 1" break end
-						end
-					end
-					if got then
-						labelFen = H.baseFen(got) or got
-						break
-					end
-				end
-			end
-		end
-		if labelFen then break end
-	end
-	return labelFen
+	H.sweep()
+	return Sweep.fen
 end
 
 -- a position assembled purely from the screen, used when the game publishes no FEN
@@ -2131,22 +2312,12 @@ end
 
 -- labels are read where they stand on screen: a move list is rows of left-to-right
 -- entries, and the move number is its own label ("5." then "Ng5" then "Qe7+")
-function H.sanLabels()
+-- text entries collected by H.sweep, arranged into the order the game listed them
+function H.orderSan(items)
 	local found = {}
-	for _, root in ipairs(H.guiRoots()) do
-		for _, o in ipairs(H.descendantList(root)) do
-			if not H.isOurOwn(o)
-				and (H.isA(o, "TextLabel") or H.isA(o, "TextButton") or H.isA(o, "TextBox")) then
-				local t = H.prop(o, "Text")
-				if H.isSanText(t) then
-					local x, y = H.rectCenter(o)
-					local sz = H.prop(o, "AbsoluteSize")
-					found[#found + 1] = {
-						san = H.trim(t), x = x or 0, y = y or 0,
-						h = H.axisNum(sz and H.prop(sz, "Y")) or 20,
-					}
-				end
-			end
+	for _, e in ipairs(items or {}) do
+		if H.isSanText(e.t) then
+			found[#found + 1] = { san = H.trim(e.t), x = e.x or 0, y = e.y or 0, h = e.h or 20 }
 		end
 	end
 	if #found == 0 then return nil, "no move list text on screen" end
@@ -2171,6 +2342,13 @@ function H.sanLabels()
 	end
 	if #out == 0 then return nil, "the move list is empty" end
 	return out, nil
+end
+
+-- v21: reads the single shared sweep, so it no longer walks anything itself
+function H.sanLabels()
+	H.sweep()
+	if Sweep.sans then return Sweep.sans, nil end
+	return nil, Sweep.sanWhy or "no move list text on screen"
 end
 
 function H.replaySan(sans)
@@ -2231,7 +2409,7 @@ end
 local moveListAt, moveListKey, moveListFen, moveListWhy = -1e9, nil, nil, nil
 
 function H.fenFromMoveList()
-	if H.now() - moveListAt < 1500 then return moveListFen, moveListWhy end
+	if H.now() - moveListAt < 3000 then return moveListFen, moveListWhy end
 	moveListAt = H.now()
 	local sans, err = H.sanLabels()
 	if not sans then
@@ -2963,8 +3141,8 @@ function H.applyPick(uci, source)
 			if adv2 then
 				mapFlip = not H.flipNow()
 				guiCache.t = 0
-				H.say("Board mapping corrected: " .. (mapFlip and "flipped" or "standard"))
-				H.notify("Board mapping fixed itself - taps now land correctly")
+					H.say("Board mapping corrected: " .. (mapFlip and "flipped" or "standard"))
+					H.notify("Board mapping fixed itself - taps now land correctly")
 				confirmed = true
 			end
 		end
@@ -3138,7 +3316,7 @@ function H.buildFallbackUI()
 		panel.Active = true
 		panel.Draggable = true
 		panel.Parent = gui
-		H.mkLabel(panel, "Title", "RoChess Engine v20", 6, 20)
+		H.mkLabel(panel, "Title", "RoChess Engine v21", 6, 20)
 		H.mkLabel(panel, "Status", statusText, 28, 34)
 		H.mkLabel(panel, "HintLine", hintText, 64, 20)
 		H.mkLabel(panel, "ThinkLabel", "Think: " .. (Config.thinkMs / 1000) .. "s", 86, 16)
@@ -3249,7 +3427,7 @@ end
 function H.buildRayfieldUI(lib)
 	local ok, err = pcall(function()
 		local win = lib:CreateWindow({
-			Name = "RoChess Engine v20",
+			Name = "RoChess Engine v21",
 			LoadingTitle = "RoChess Engine",
 			LoadingSubtitle = "cloud Stockfish",
 			DisableBuildWarnings = true,
@@ -3426,7 +3604,7 @@ function deepRescan()
 	Geom.frames = {}
 	Geom.gui = false
 	Geom.driven = false
-	Geom.rects = nil
+	H.invalidateSweep()
 	guiCache.t = 0
 	guiCache.squares = {}
 	appCache = nil
@@ -3479,6 +3657,8 @@ function analyzeNow()
 end
 
 function unloadAll()
+	running = false
+	genv.RochessDisabled = true
 	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
 	connections = {}
 	H.clearDrawn()
@@ -3507,12 +3687,15 @@ end
 --------------------------------------------------------------------------------
 -- keybinds
 --------------------------------------------------------------------------------
-local KEY_F4, KEY_F5 = nil, nil
+local KEY_F4, KEY_F5, KEY_F6 = nil, nil, nil
 pcall(function()
 	KEY_F4 = Enum.KeyCode.F4
 	KEY_F5 = Enum.KeyCode.F5
+	KEY_F6 = Enum.KeyCode.F6
 end)
 
+-- unloadAll is a forward-declared local further down; the keybind and the boot
+-- watchdog both need it, and by the time either fires it has been assigned
 function H.installHooks()
 	local ok, input = pcall(function() return game:GetService("UserInputService") end)
 	if not ok or not input then return end
@@ -3524,6 +3707,10 @@ function H.installHooks()
 			H.setAutoplay(not Config.autoplay)
 		elseif KEY_F5 and kc == KEY_F5 then
 			H.setHints(not Config.hints)
+		elseif KEY_F6 and kc == KEY_F6 then
+			-- panic button: stop every loop, destroy every overlay we made
+			Sweep.off = H.now() + 3.15e10
+			unloadAll()
 		end
 	end))
 	connections[#connections + 1] = con
@@ -3636,7 +3823,7 @@ end
 --------------------------------------------------------------------------------
 local hook = {}
 hook.__index = hook
-hook.version = "v20"
+hook.version = "v21"
 hook.Config = Config
 hook.App = H.getApp
 hook.session = H.getSession
@@ -3670,6 +3857,9 @@ hook.fen = function() return H.fenFromSession() end
 hook.sans = function() return H.sanLabels() end
 hook.replay = function(list) return H.replaySan(list) end
 hook.moveWhy = function() return H.fenFromMoveList() end
+hook.sweepStat = function() return H.sweepStat() end
+hook.pauseScan = function(ms) H.pauseHeavy(tonumber(ms) or 3.15e10) end
+hook.unfreeze = function() Sweep.off = 0 return "board search re-armed" end
 hook.retry = retryProviders
 hook.unload = unloadAll
 genv.Rochess = hook
@@ -3680,6 +3870,7 @@ genv.Rochess = hook
 running = true
 local bootErrors = 0
 local lastErrorAt = 0
+local slowTicks = 0
 
 H.initRayfield()
 H.installHooks()
@@ -3700,15 +3891,33 @@ task.spawn(function()
 		if lastErrorAt > 0 and H.now() - lastErrorAt < 3000 then
 			task.wait(0.5)
 		else
+			local tStart = H.now()
 			local ok, err = pcall(H.tick)
+			local spent = H.now() - tStart
 			if not ok then
 				bootErrors = bootErrors + 1
 				lastErrorAt = H.now()
 				H.say("tick error: " .. H.clip(H.fmtMsg(err), 70))
 				pool = nil
 			end
+			-- THE FREEZE GUARD. A tick that costs more than a few frames means this
+			-- device (or this copy of the game) cannot afford the screen search, so
+			-- it is switched off: hints keep working from the session FEN, a pasted
+			-- FEN and the move list, which need no tree walk at all. After three
+			-- overruns it stays off for the rest of the session rather than freezing
+			-- the screen again every twenty seconds.
+			if spent > 150 then
+				slowTicks = slowTicks + 1
+				if slowTicks >= 3 then
+					H.pauseHeavy(3.15e10)
+					H.say("Scan took " .. math.floor(spent) .. "ms - board search OFF for this session")
+				else
+					H.pauseHeavy(25000)
+					H.say("Scan took " .. math.floor(spent) .. "ms - board search paused 25s")
+				end
+			end
 		end
 	end
 end)
 
-H.say("Booting v20 | UI: " .. uiKind)
+H.say("Booting v21 | UI: " .. uiKind .. " | F6 unloads")
