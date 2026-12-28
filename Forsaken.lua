@@ -1225,22 +1225,35 @@ local function findMinigameInstance(name, sub)
 	end)
 	return found
 end
+local minigameMissUntil = {}   -- key -> tick() before which we don't look again
+local minigameWarned = {}
 local function getMinigameModule(name, sub)
 	local key = name .. (sub or "")
-	if minigameModules[key] ~= nil then return minigameModules[key] or nil end
+	local cached = minigameModules[key]
+	if cached then return cached end
+	-- A miss is NOT cached forever: the minigame modules may not exist yet when the
+	-- script starts (they load with the round). Caching the miss used to disable the
+	-- flow hook and the module solvers for the rest of the session.
+	if minigameMissUntil[key] and tick() < minigameMissUntil[key] then return nil end
 	local mod
 	local inst = findMinigameInstance(name, sub)
 	if inst then pcall(function() mod = require(inst) end) end
-	minigameModules[key] = mod or false
 	if mod then
+		minigameModules[key] = mod
+		minigameMissUntil[key] = nil
 		print("[D Hub] Minigame module loaded: " .. name .. (sub and ("." .. sub) or "") .. "  <- " .. fullName(inst))
 	else
-		warn("[D Hub] Minigame module not found: " .. name .. (sub and ("." .. sub) or ""))
+		minigameMissUntil[key] = tick() + 2
+		if not minigameWarned[key] then
+			minigameWarned[key] = true
+			warn("[D Hub] Minigame module not found yet: " .. name .. (sub and ("." .. sub) or "") .. " (will keep looking)")
+		end
 	end
 	return mod
 end
 local function resetMinigameModules()
 	minigameModules = {}
+	minigameMissUntil = {}
 	genState.solver = nil
 end
 
@@ -1553,7 +1566,7 @@ local function hookAllMinigames()
 	if type(hookfunction) ~= "function" then
 		if not sessionHookWarned then
 			sessionHookWarned = true
-			warn("[D Hub] This executor has no hookfunction — minigame sessions will be discovered by scanning instead (Flow still works).")
+			warn("[D Hub] This executor has no hookfunction. Generator auto-solve needs hookfunction (or getgc) to read the open puzzle, so solving will NOT work here.")
 		end
 		return false
 	end
@@ -1636,7 +1649,7 @@ local function hookFlowInput()
 		-- module scan / getgc routes in findLiveBoard(), so this is not fatal.
 		if not flowHookWarned then
 			flowHookWarned = true
-			warn("[D Hub] No hookfunction on this executor — the solver will look the board up directly instead.")
+			warn("[D Hub] No hookfunction on this executor: the Dot Numberlink board cannot be read, so auto-solve will NOT work here. Use an executor with hookfunction.")
 		end
 		flowHookAttempted = true -- don't retry every frame; the hook is NOT installed
 		return false
@@ -1857,7 +1870,14 @@ local function solveOpenPuzzle()
 	local function restorePhase()
 		if genState.phase == "solving" then genState.phase = previousPhase ~= "solving" and previousPhase or "idle" end
 	end
-	local board, renderer = findLiveBoard()
+	-- The puzzle UI and the board object do not always appear in the same frame.
+	-- Wait up to ~2 s for the board instead of giving up on the first look.
+	local board, renderer
+	for _ = 1, 20 do
+		board, renderer = findLiveBoard()
+		if board then break end
+		task.wait(0.1)
+	end
 	if not board then
 		genState.lastError = "no live board found (executor may not support hookfunction)"
 		warn("[D Hub] " .. genState.lastError)
@@ -3056,7 +3076,9 @@ connections.genautoopen = RunService.Heartbeat:Connect(function()
 			warn("[D Hub] " .. genState.lastError)
 		end
 		local okRun = ok and err
-		if not okRun then genRetryAt[entry.obj] = tick() + 4 end
+		-- Cool down when the run failed OR the puzzle is still open but nothing could
+		-- solve it: re-pressing the prompt every frame in that state is pure spam.
+		if not okRun or puzzleGuiOpen() then genRetryAt[entry.obj] = tick() + 6 end
 		genBusy = false
 	end)
 end)
@@ -3064,12 +3086,16 @@ end)
 -- Solve whatever puzzle is on screen, whenever it appears — even if the player
 -- opened the generator themselves. This is the "solution can be set for how many
 -- seconds" feature: the delay between cells is GenStepDelay.
+local lastAutoSolveTry = -math.huge
 connections.genautosolve = RunService.Heartbeat:Connect(function()
 	if not Config.GenAutoSolve then return end
 	-- genBusy is the single re-entrancy guard; a stale phase must never block us,
 	-- otherwise auto-solve works once and then silently stops forever.
 	if genBusy then return end
 	if not puzzleGuiOpen() then return end
+	-- throttle: a puzzle we cannot read must not trigger a full board scan every frame
+	if tick() - lastAutoSolveTry < 0.75 then return end
+	lastAutoSolveTry = tick()
 	genBusy = true
 	task.spawn(function()
 		local ok, err = pcall(function()
