@@ -54,6 +54,17 @@ if (cfg.moduleLateSec or 0) > 0 then
   task.delay(cfg.moduleLateSec, function() MinigamesF._children[#MinigamesF._children + 1] = FlowClient; FlowClient._parent = MinigamesF end)
 end
 
+local ConnectClient = newInst("ModuleScript", "ConnectClientMinigame", MinigamesF)
+local ConnectInput = newInst("ModuleScript", "ConnectInput", ConnectClient)
+local ConnectModule = {}
+ConnectInput._module = ConnectModule
+_G.__registerFn(ConnectModule, "new")
+local LockClient = newInst("ModuleScript", "LockClientMinigame", MinigamesF)
+local LockModule = {}
+LockClient._module = LockModule
+LockModule["MinigameKey(ClassValues)"] = { Start = function(session) end }
+_G.__registerFn(LockModule["MinigameKey(ClassValues)"], "Start")
+
 -- Board -----------------------------------------------------------------------
 local function buildBoard(size, npairs)
   local used, pairs_ = {}, {}
@@ -140,8 +151,64 @@ local function buildBoard(size, npairs)
 end
 _G.__buildBoard = buildBoard
 
+-- Blob Numberlink: every blob has a colour; connect the two blobs of each colour.
+local function buildBlobBoard(npairs)
+  local board = { Blobs = {}, Pairs = {}, _joined = {} }
+  local id = 0
+  for colour = 1, npairs do
+    id = id + 1; board.Blobs[id] = colour
+    id = id + 1; board.Blobs[id] = colour
+  end
+  function board:Connect(a, b)
+    local ca, cb = self.Blobs[a], self.Blobs[b]
+    if not ca or ca ~= cb or a == b then return false end
+    if self._joined[a] or self._joined[b] then return false end
+    self._joined[a] = true; self._joined[b] = true
+    return true
+  end
+  function board:IsSolved()
+    for id in pairs(self.Blobs) do if not self._joined[id] then return false end end
+    return true
+  end
+  return board
+end
+_G.__buildBlobBoard = buildBlobBoard
+
+-- Lock: a needle sweeps a circle; press while it is on the white mark, seven times.
+local function buildLockBoard(now)
+  local board = { State = { AnchorTime = now }, _hits = 0, _broken = false }
+  board._speed = 2.2            -- radians per second
+  board._target = 1.3          -- centre of the white mark
+  board._half = 0.35           -- half-width of the white mark
+  function board:AngleAt(t)
+    local a = ((t - self.State.AnchorTime) * self._speed) % (2 * math.pi)
+    return a
+  end
+  function board:IsOnTarget(angle)
+    local d = math.abs(angle - self._target)
+    d = math.min(d, 2 * math.pi - d)
+    return d <= self._half
+  end
+  function board:Press(t)
+    if self._broken then return false end
+    if self:IsOnTarget(self:AngleAt(t)) then
+      self._hits = self._hits + 1
+      if self._hits >= 7 then self._broken = true end
+      return true
+    end
+    self._hits = 0
+    return false
+  end
+  function board:IsBroken() return self._broken end
+  return board
+end
+_G.__buildLockBoard = buildLockBoard
+
 -- Session / layers -------------------------------------------------------------
-_G.__stats = { presses = 0, opened = 0, layersDone = 0 }
+-- Each layer deals the generator one of four minigames, in the order cfg.kinds.
+-- kind -> the generator's Puzzle attribute and the game's own entry point.
+local KIND_ATTR = { flow = "FlowServerMinigame", blob = "ConnectServerMinigame", lock = "LockServerMinigame" }
+_G.__stats = { presses = 0, opened = 0, layersDone = 0, kinds = {} }
 local activeG = nil   -- the generator whose prompt the player is using
 
 local function setPuzzleUI(g, on)
@@ -158,41 +225,69 @@ local function setPuzzleUI(g, on)
   end
 end
 
-local function startLayer(g)
-  local board = buildBoard(cfg.size, cfg.pairs or 4)
-  local session = { Board = board, Renderer = { Board = board, Render = function() end, Pulse = function() end }, Ended = false }
-  _G.__stats.opened = _G.__stats.opened + 1
-  if (cfg.uiFirstSec or 0) > 0 then
-    setPuzzleUI(g, true)
-    g.pendingSession = session
-    task.delay(cfg.uiFirstSec, function() g.session = session; g.pendingSession = nil end)
+local function kindFor(g)
+  local kinds = cfg.kinds or { "flow" }
+  return kinds[((g.id - 1 + g.layer) % #kinds) + 1]
+end
+
+local function makeSessionFor(kind)
+  if kind == "flow" then
+    local board = buildBoard(cfg.size, cfg.pairs or 4)
+    return { Board = board, Renderer = { Board = board, Render = function() end, Pulse = function() end }, Ended = false }
+  elseif kind == "blob" then
+    local board = buildBlobBoard(cfg.blobs or 5)
+    return { Board = board, Renderer = { Board = board, Render = function() end, Pulse = function() end }, Ended = false }
+  else
+    local board = buildLockBoard(_G.__frameTimeGetter())
+    local session = { __renderer = { Board = board, Play = function() end }, Network = { FireServer = function() end }, Ended = false }
+    session.Board = board
     return session
   end
+end
+
+local function startLayer(g)
+  local kind = kindFor(g)
+  g.kind = kind
+  g.gen:SetAttribute("Puzzle", KIND_ATTR[kind])
+  _G.__stats.kinds[kind] = (_G.__stats.kinds[kind] or 0) + 1
+  local session = makeSessionFor(kind)
+  _G.__stats.opened = _G.__stats.opened + 1
   g.session = session
   setPuzzleUI(g, true)
+  g.kindNow = kind
+  -- the game constructs the session through the game's own entry point, so a hook sees it
+  if kind == "flow" then return FlowModule.new(session) end
+  if kind == "blob" then return ConnectModule.new(session) end
+  LockModule["MinigameKey(ClassValues)"].Start(session)
   return session
 end
 
--- The game constructs the session through the module's current `new`, so a hook sees it.
-FlowModule.new = function(...)
-  local g = activeG
-  if not g then return { Board = buildBoard(cfg.size, cfg.pairs or 4), Renderer = {}, Ended = true } end
-  return startLayer(g)
+-- The game's constructors (what the hub hooks). They hand back the session they were given.
+FlowModule.new = function(session)
+  return session
+end
+ConnectModule.new = function(session)
+  return session
 end
 
 local function openPuzzleNow(g)
   if g.layer >= cfg.layers then return end
-  if g.pendingSession then return end
   if g.session and not g.session.Ended then return end
   activeG = g
-  FlowModule.new()
+  startLayer(g)
   activeG = nil
+end
+
+local function boardDone(board)
+  if type(board.IsSolved) == "function" and board:IsSolved() then return true end
+  if type(board.IsBroken) == "function" and board:IsBroken() then return true end
+  return false
 end
 
 _G.__worldTick = function()
   local now = _G.__frameTimeGetter()
   for _, g in ipairs(gens) do
-    if g.session and not g.session.Ended and g.session.Board:IsSolved() then
+    if g.session and not g.session.Ended and boardDone(g.session.Board) then
       g.session.Ended = true
       g.layer = g.layer + 1
       _G.__stats.layersDone = _G.__stats.layersDone + 1
@@ -217,7 +312,7 @@ fireproximityprompt = function(p)
       _G.__stats.presses = _G.__stats.presses + 1
       if _G.__stats.presses <= cfg.failFirst then return end
       if g.layer >= cfg.layers then return end
-      if g.pendingSession or (g.session and not g.session.Ended) then return end
+      if g.session and not g.session.Ended then return end
       task.delay(0.3, function() openPuzzleNow(g) end)
       return
     end
@@ -226,4 +321,19 @@ end
 _G.__allDone = function()
   for _, g in ipairs(gens) do if g.layer < cfg.layers then return false end end
   return true
+end
+
+-- A killer three studs away, so killer-related features run their real code paths.
+if (cfg.killer ~= false) then
+  local kchar = newInst("Model", "c00lkiddPlayer", Workspace)
+  kchar:SetAttribute("Killer", true)
+  local khrp = newInst("Part", "HumanoidRootPart", kchar)
+  khrp._props.Position = V3(3, 5, 0)
+  local khum = newInst("Humanoid", "Humanoid", kchar)
+  khum.Health = 100; khum.MaxHealth = 100
+  local anim = newInst("Animator", "Animator", khum)
+  anim.GetPlayingAnimationTracks = function() return {} end
+  local players = game:GetService("Players")
+  players.GetPlayers = function() return { lp, { Name = "c00lkiddPlayer", Character = kchar, GetAttribute = function() return true end } } end
+  _G.__killer = kchar
 end

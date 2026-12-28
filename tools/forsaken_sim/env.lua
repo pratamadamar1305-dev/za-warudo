@@ -12,14 +12,17 @@ local function makeSignal()
       for i, g in ipairs(s.fns) do if g == f then table.remove(s.fns, i) break end end
     end, Connected = true }
   end
-  s.Wait = function() end
+  -- Signal:Wait() yields one frame when called from a task, like the real thing
+  s.Wait = function()
+    if coroutine.isyieldable() then coroutine.yield(1 / 60) end
+  end
   return s
 end
 local function fire(sig, ...)
   for _, f in ipairs({ table.unpack(sig.fns) }) do
-    local ok, err = pcall(f, ...)
+    local ok, err = xpcall(f, function(e) return tostring(e) .. " | " .. debug.traceback("", 2):gsub("\n", " / ") end, ...)
     if not ok then
-      print("[heartbeat error] " .. tostring(err))
+      if (_G.__errs or 0) < 5 then print("[heartbeat error] " .. tostring(err)) end
       _G.__errs = (_G.__errs or 0) + 1
     end
   end
@@ -42,10 +45,19 @@ end
 V3MT.__div = function(a, n) return V3(a.X / n, a.Y / n, a.Z / n) end
 V3MT.__unm = function(a) return V3(-a.X, -a.Y, -a.Z) end
 
+local CFMT = {}
+CFMT.__index = function(t, k)
+  if k == "Position" then return rawget(t, "_pos") end
+  if k == "LookVector" then return V3(0, 0, -1) end
+  if k == "X" or k == "Y" or k == "Z" then return rawget(t, "_pos")[k] end
+end
+CFMT.__add = function(cf, v) return _G.CFrame.new(rawget(cf, "_pos") + v) end
+CFMT.__sub = function(cf, v) return _G.CFrame.new(rawget(cf, "_pos") - v) end
+local function newCF(p) return setmetatable({ _pos = p }, CFMT) end
 _G.Vector3 = { new = function(x, y, z) return V3(x or 0, y or 0, z or 0) end, zero = V3(0, 0, 0) }
 _G.CFrame = { new = function(x, y, z)
-  if type(x) == "table" and x.X then return { Position = x, LookVector = V3(0, 0, -1) } end
-  return { Position = V3(x or 0, y or 0, z or 0), LookVector = V3(0, 0, -1) }
+  if type(x) == "table" and x.X then return newCF(x) end
+  return newCF(V3(x or 0, y or 0, z or 0))
 end }
 _G.Color3 = { fromRGB = function() return {} end, new = function() return {} end }
 _G.UDim2 = { new = function() return {} end, fromOffset = function() return {} end }
@@ -64,6 +76,8 @@ Inst.__index = function(self, k)
   if v ~= nil then return v end
   if k == "Name" then return rawget(self, "_name") end
   if k == "Parent" then return rawget(self, "_parent") end
+  if k == "CFrame" and props.Position then return newCF(props.Position) end
+  if k == "Size" and (self._class == "Part" or self._class == "MeshPart") then return V3(2, 2, 1) end
   local ch = rawget(self, "_children")
   if ch and type(k) == "string" and k:sub(1, 1) ~= "_" then
     for _, c in ipairs(ch) do if c._name == k then return c end end

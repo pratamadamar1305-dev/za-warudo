@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Run every simulated scenario against a Forsaken.lua and print one RESULT line each.
+# usage: tools/forsaken_sim/matrix.sh [path/to/Forsaken.lua]
+here="$(cd "$(dirname "$0")" && pwd)"
+script="${1:-$here/../../Forsaken.lua}"
+run() { printf '%-44s ' "$*"; python3 "$here/run.py" "$script" "$@" 2>&1 | grep RESULT || echo "CRASH"; }
+run
+run --kinds blob
+run --kinds lock
+run --kinds flow,blob,lock --count 3
+run --count 5
+run --size 7 --pairs 8
+run --fail-first 20
+run --ui-first 0.5
+run --module-late 5 --prompt-ready 6
+run --weak
+python3 "$here/smoke.py" "$script" | sed 's/^/smoke: /'
