@@ -65,6 +65,14 @@ LockClient._module = LockModule
 LockModule["MinigameKey(ClassValues)"] = { Start = function(session) end }
 _G.__registerFn(LockModule["MinigameKey(ClassValues)"], "Start")
 
+local GearClient = newInst("ModuleScript", "GearClientMinigame", MinigamesF)
+local GearInput = newInst("ModuleScript", "GearInput", GearClient)
+local GearModule = {}
+GearInput._module = GearModule
+-- the game's constructor: hands back the session that was prepared for it
+GearModule.new = function(a, b, c) return GearModule._pending end
+_G.__registerFn(GearModule, "new")
+
 -- Board -----------------------------------------------------------------------
 local function buildBoard(size, npairs)
   local used, pairs_ = {}, {}
@@ -204,23 +212,40 @@ local function buildLockBoard(now)
 end
 _G.__buildLockBoard = buildLockBoard
 
+local gearHolder = newInst("Folder", "Gears", ingame)
+for i = 1, cfg.gearCount or 8 do
+  local gm = newInst("Model", "Gear", gearHolder)
+  gm._props.Position = V3(4 + 2 * i, 5, 8)
+  local root = newInst("Part", "Root", gm)
+  root._props.Position = V3(4 + 2 * i, 5, 8)
+  local gp = newInst("ProximityPrompt", "Prompt", root)
+  gp._gearModel = gm
+end
+_G.__gearPickups = 0
+
 -- Session / layers -------------------------------------------------------------
 -- Each layer deals the generator one of four minigames, in the order cfg.kinds.
 -- kind -> the generator's Puzzle attribute and the game's own entry point.
-local KIND_ATTR = { flow = "FlowServerMinigame", blob = "ConnectServerMinigame", lock = "LockServerMinigame" }
+local KIND_ATTR = { flow = "FlowServerMinigame", blob = "ConnectServerMinigame", lock = "LockServerMinigame", gear = "GearServerMinigame" }
 _G.__stats = { presses = 0, opened = 0, layersDone = 0, kinds = {} }
 local activeG = nil   -- the generator whose prompt the player is using
 
+local uiOwner = nil
 local function setPuzzleUI(g, on)
   local pg = lp.PlayerGui
   local existing = pg:FindFirstChild("PuzzleUI")
   if on then
-    if not existing then
-      g.ui = newInst("ScreenGui", "PuzzleUI", pg)
-      g.ui.Enabled = true
-    end
-  else
+    -- one puzzle window per player: the newest puzzle replaces the old window
     if existing then existing:Destroy() end
+    if cfg.debug then print(string.format("[sim] t=%.2f window ON gen%d", _G.__frameTimeGetter(), g.id)) end
+    g.ui = newInst("ScreenGui", "PuzzleUI", pg)
+    g.ui.Enabled = true
+    uiOwner = g
+  else
+    -- only the generator that opened the window can close it
+    if cfg.debug then print(string.format("[sim] t=%.2f window OFF gen%d owner=%s", _G.__frameTimeGetter(), g.id, tostring(uiOwner and uiOwner.id))) end
+    if uiOwner == g and existing then existing:Destroy() end
+    if uiOwner == g then uiOwner = nil end
     g.ui = nil
   end
 end
@@ -230,7 +255,29 @@ local function kindFor(g)
   return kinds[((g.id - 1 + g.layer) % #kinds) + 1]
 end
 
+local GEAR_NEEDED_DEGREES = 90
+local function makeGearSession(g)
+  local session = { Renderer = {}, Ended = false }
+  local acc = 0
+  session.Board = { IsSolved = function() return session.Ended end }
+  local c = {}
+  c.OnTurn = function(degrees)
+    if session.Ended then return end
+    local held = lp:GetAttribute("Gears") or 0
+    if held < 1 then return end
+    acc = acc + (degrees or 0)
+    if acc >= GEAR_NEEDED_DEGREES then
+      acc = 0
+      lp:SetAttribute("Gears", held - 1)
+      session.Ended = true
+    end
+  end
+  GearModule._pending = session
+  return GearModule.new(nil, nil, c), c
+end
+
 local function makeSessionFor(kind)
+  if kind == "gear" then return nil end
   if kind == "flow" then
     local board = buildBoard(cfg.size, cfg.pairs or 4)
     return { Board = board, Renderer = { Board = board, Render = function() end, Pulse = function() end }, Ended = false }
@@ -247,11 +294,18 @@ end
 
 local function startLayer(g)
   local kind = kindFor(g)
+  if cfg.debug then print(string.format("[sim] t=%.2f open gen%d layer%d %s", _G.__frameTimeGetter(), g.id, g.layer, kind)) end
   g.kind = kind
   g.gen:SetAttribute("Puzzle", KIND_ATTR[kind])
   _G.__stats.kinds[kind] = (_G.__stats.kinds[kind] or 0) + 1
-  local session = makeSessionFor(kind)
   _G.__stats.opened = _G.__stats.opened + 1
+  if kind == "gear" then
+    local session = makeGearSession(g)
+    g.session = session
+    setPuzzleUI(g, true)
+    return session
+  end
+  local session = makeSessionFor(kind)
   g.session = session
   setPuzzleUI(g, true)
   g.kindNow = kind
@@ -287,7 +341,9 @@ end
 _G.__worldTick = function()
   local now = _G.__frameTimeGetter()
   for _, g in ipairs(gens) do
-    if g.session and not g.session.Ended and boardDone(g.session.Board) then
+    if g.session and not g.session.counted and boardDone(g.session.Board) then
+      if cfg.debug then print(string.format("[sim] t=%.2f done gen%d layer%d", now, g.id, g.layer + 1)) end
+      g.session.counted = true
       g.session.Ended = true
       g.layer = g.layer + 1
       _G.__stats.layersDone = _G.__stats.layersDone + 1
@@ -306,6 +362,14 @@ game:GetService("RunService").Heartbeat:Connect(function() _G.__worldTick() end)
 
 -- The hub fires a generator's prompt. Presses in the failing window do nothing.
 fireproximityprompt = function(p)
+  if p._gearModel then
+    local gm = p._gearModel
+    if gm._destroyed then return end
+    gm:Destroy()
+    _G.__gearPickups = _G.__gearPickups + 1
+    lp:SetAttribute("Gears", (lp:GetAttribute("Gears") or 0) + 1)
+    return
+  end
   for _, g in ipairs(gens) do
     if p == g.prompt then
       if _G.__frameTimeGetter() < (cfg.promptReadySec or 0) then return end

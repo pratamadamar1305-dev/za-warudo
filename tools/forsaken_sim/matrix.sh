@@ -6,6 +6,8 @@ script="${1:-$here/../../Forsaken.lua}"
 run() { printf '%-44s ' "$*"; python3 "$here/run.py" "$script" "$@" 2>&1 | grep RESULT || echo "CRASH"; }
 run
 run --kinds blob
+run --kinds gear --count 3 --gears 20
+run --kinds flow,blob,gear,lock --count 4 --gears 20
 run --kinds lock
 run --kinds flow,blob,lock --count 3
 run --count 5

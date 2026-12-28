@@ -272,3 +272,7 @@ _G.__frame = function(dt)
 end
 _G.__frames = function(n, dt) for _ = 1, n do _G.__frame(dt) end end
 _G.V3 = V3
+-- Luau additions that Roblox provides (the script uses math.clamp)
+if not math.clamp then math.clamp = function(x, lo, hi) if x < lo then return lo elseif x > hi then return hi end return x end end
+if not math.sign then math.sign = function(x) return x > 0 and 1 or (x < 0 and -1 or 0) end end
+if not math.round then math.round = function(x) return math.floor(x + 0.5) end end

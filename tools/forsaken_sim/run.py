@@ -23,13 +23,15 @@ ap.add_argument("--ui-first", type=float, default=0)
 ap.add_argument("--pairs", type=int, default=4)
 ap.add_argument("--count", type=int, default=1)
 ap.add_argument("--prompt-ready", type=float, default=0)
+ap.add_argument("--debug", action="store_true")
+ap.add_argument("--gears", type=int, default=8)
 ap.add_argument("--kinds", default="flow", help="comma list of flow,blob,lock dealt in order per layer")
 a = ap.parse_args()
 
 lua = LuaRuntime(unpack_returned_tuples=True, register_eval=False)
 lua.execute(open(os.path.join(here, "env.lua"), encoding="utf-8").read())
 kinds_lua = "{" + ", ".join(chr(34) + k + chr(34) for k in a.kinds.split(",")) + "}"
-lua.execute(f"_G.__cfg = {{ size={a.size}, layers={a.layers}, failFirst={a.fail_first}, moduleLateSec={a.module_late}, uiFirstSec={a.ui_first}, pairs={a.pairs}, count={a.count}, promptReadySec={a.prompt_ready}, kinds={kinds_lua} }}")
+lua.execute(f"_G.__cfg = {{ size={a.size}, layers={a.layers}, failFirst={a.fail_first}, moduleLateSec={a.module_late}, uiFirstSec={a.ui_first}, pairs={a.pairs}, count={a.count}, promptReadySec={a.prompt_ready}, gearCount={a.gears}, debug={'true' if a.debug else 'false'}, kinds={kinds_lua} }}")
 if a.weak:
     lua.execute("_G.__noHook = true; hookfunction = nil; getgc = nil")
 lua.execute(open(os.path.join(here, "world.lua"), encoding="utf-8").read())

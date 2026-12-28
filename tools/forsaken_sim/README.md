@@ -21,8 +21,16 @@ python3 tools/forsaken_sim/run.py Forsaken.lua --weak             # no hookfunct
 python3 tools/forsaken_sim/run.py Forsaken.lua --size 7 --pairs 8
 ```
 
+Per-minigame runs: `--kinds flow|blob|gear|lock` (comma list, dealt per layer),
+`--gears N` (gear pickups on the map), `--speed S` (seconds per step), `--debug`
+(prints every open/finish/window event with the simulated time).
+
 Limits: the mock does not reproduce the real game's UI names, timing, or board
-rules beyond Dot Numberlink. Blob, Gear and Lock are not simulated yet.
+rules. Dot, Blob, Lock and Gear are modelled from the wiki rules and the hub's
+own API usage; none has been run in the real game. Gear supply is finite (no
+respawn), so more gears than `--gears` stops with an honest "no gears" error.
+The seconds-per-step slider drives Dot and Blob; Gear uses its own turn delay
+and Lock follows the game's rotation.
 
 ## Test matrix
 
@@ -34,6 +42,9 @@ each. Last run on this branch (all generators finish unless noted):
 | Dot Numberlink only | 5/5 layers |
 | Blob (Connect) only | 5/5 layers |
 | Lock only | 5/5 layers |
+| Gear only | 5/5 layers |
+| Gear, 3 generators, 20 gears | 15/15 layers |
+| Flow + Blob + Gear + Lock across 4 generators | 20/20 layers |
 | Flow + Blob + Lock across 3 generators | 15/15 layers |
 | five generators (Generator Auto Farm) | 25/25 layers |
 | 7x7 board, 8 pairs | 5/5 layers |
@@ -43,5 +54,3 @@ each. Last run on this branch (all generators finish unless noted):
 | weak executor (no hookfunction) | not supported; says so in the console |
 | smoke: all 41 boolean features on, killer present | 0 errors in 30 s |
 
-Not simulated: Gears (needs gear models, prompts and the turn API). Gear solving was
-verified in an earlier session against a different harness and is unverified here.

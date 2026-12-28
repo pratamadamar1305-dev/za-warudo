@@ -2706,13 +2706,13 @@ local function sessionAlive(kind)
 			alive = puzzleGuiOpen()
 		elseif kind == "gear" then
 			if s.Ended == true then alive = false; return end
-			-- Gears count is a hint, not proof. If the attribute is missing or
-			-- unreadable (nil) we must NOT declare a live gear session dead, or the
-			-- gear solver never runs at all on that build. Only a definite 0 does.
-			local hasGears = true
-			local okG, raw = pcall(function() return LocalPlayer:GetAttribute("Gears") end)
-			if okG and type(raw) == "number" and raw <= 0 then hasGears = false end
-			alive = puzzleGuiOpen() and hasGears
+			-- The gear window being open is what makes this session live. Do NOT
+			-- also require gears in hand: a freshly opened gear generator starts
+			-- with 0 gears (the collector fetches them AFTER the window is up), and
+			-- dropping the session at that moment threw away the only handle to the
+			-- open puzzle, so the solver never ran and the generator was abandoned.
+			-- Running out of gears is handled by the solve loop (it re-collects).
+			alive = puzzleGuiOpen()
 		elseif kind == "blob" then
 			local board = s.Board
 			if not board then alive = false; return end
