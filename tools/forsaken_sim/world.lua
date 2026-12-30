@@ -22,6 +22,9 @@ local function makeGenerator(i, pos)
   local main = newInst("Part", "Main", gen)
   main._props.Position = pos
   local prompt = newInst("ProximityPrompt", "Prompt", main)
+  -- Roblox's own hold API, used when the executor lacks fireproximityprompt
+  prompt.InputHoldBegin = function(self) self._held = true end
+  prompt.InputHoldEnd = function(self) if self._held then self._held = false; _G.__firePromptImpl(self) end end
   local positions = newInst("Folder", "Positions", gen)
   for _, nm in ipairs({ "Center", "Right", "Left" }) do
     local p = newInst("Part", nm, positions)
@@ -361,7 +364,7 @@ end
 game:GetService("RunService").Heartbeat:Connect(function() _G.__worldTick() end)
 
 -- The hub fires a generator's prompt. Presses in the failing window do nothing.
-fireproximityprompt = function(p)
+_G.__firePromptImpl = function(p)
   if p._gearModel then
     local gm = p._gearModel
     if gm._destroyed then return end
@@ -401,3 +404,7 @@ if (cfg.killer ~= false) then
   players.GetPlayers = function() return { lp, { Name = "c00lkiddPlayer", Character = kchar, GetAttribute = function() return true end } } end
   _G.__killer = kchar
 end
+
+-- Executors differ: Delta's sUNC run marks fireproximityprompt as failing, so
+-- the hub must still open generators through the hold API when it is absent.
+if not (_G.__cfg and _G.__cfg.noFpp) then fireproximityprompt = _G.__firePromptImpl end

@@ -52,6 +52,7 @@ each. Last run on this branch (all generators finish unless noted):
 | puzzle UI appears 0.5 s before the board | 5/5 |
 | minigame modules load 5 s after start, generator opened at 6 s | 5/5 |
 | weak executor (no hookfunction) | not supported; says so in the console |
+| no fireproximityprompt (Delta sUNC lists it as failing): hold API only | 15/15 |
 | smoke: all 41 boolean features on, killer present | 0 errors in 30 s |
 
 
