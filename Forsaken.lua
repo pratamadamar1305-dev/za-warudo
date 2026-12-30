@@ -1639,7 +1639,17 @@ local function hookFlowInput()
 		local original = flowInput.new
 		if type(original) ~= "function" then error("FlowInput.new missing") end
 		hookfunction(original, function(...)
-			local session = original(...)
+			-- Run the game's constructor under xpcall so that, if the game's own
+			-- :Start() errors, we print the FULL message and traceback. The error is
+			-- re-raised unchanged, so the game behaves exactly as without the hub.
+			local out = table.pack(xpcall(original, function(e)
+				local msg = tostring(e)
+				local tb = (debug and debug.traceback) and debug.traceback(msg, 2) or msg
+				warn("[D Hub] game Dot minigame error: " .. tb)
+				return e
+			end, ...))
+			if not out[1] then error(out[2], 0) end
+			local session = out[2]
 			pcall(function()
 				if session and captureSession(session) then
 					print("[D Hub] Flow board captured through the hook (size " .. tostring(capturedBoard.Size) .. ")")
