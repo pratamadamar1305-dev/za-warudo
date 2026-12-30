@@ -22,7 +22,8 @@ python3 tools/forsaken_sim/run.py Forsaken.lua --size 7 --pairs 8
 ```
 
 Per-minigame runs: `--kinds flow|blob|gear|lock` (comma list, dealt per layer),
-`--gears N` (gear pickups on the map), `--speed S` (seconds per step), `--debug`
+`--gears N` (gear pickups on the map), `--speed S` (seconds per step), `--start-fail` (Dot session errors in :Start(), board only reachable via getgc),
+`--spawn-late S` (generators appear S seconds in, as at round start), `--debug`
 (prints every open/finish/window event with the simulated time).
 
 Limits: the mock does not reproduce the real game's UI names, timing, or board
@@ -53,6 +54,7 @@ each. Last run on this branch (all generators finish unless noted):
 | minigame modules load 5 s after start, generator opened at 6 s | 5/5 |
 | weak executor (no hookfunction) | not supported; says so in the console |
 | no fireproximityprompt (Delta sUNC lists it as failing): hold API only | 15/15 |
+| Dot session errors in :Start(), hook never captures it (seen in a real round); board found via getgc | 25/25 |
 | smoke: all 41 boolean features on, killer present | 0 errors in 30 s |
 
 

@@ -283,6 +283,10 @@ local function makeGearSession(g)
   return GearModule.new(nil, nil, c), c
 end
 
+_G.__gcList = {}
+-- executor getgc(): every table the sim has created that is still alive
+getgc = function(all) return _G.__gcList end
+
 local function makeSessionFor(kind)
   if kind == "gear" then return nil end
   if kind == "flow" then
@@ -317,7 +321,17 @@ local function startLayer(g)
   setPuzzleUI(g, true)
   g.kindNow = kind
   -- the game constructs the session through the game's own entry point, so a hook sees it
-  if kind == "flow" then return FlowModule.new(session) end
+  if kind == "flow" then
+    if cfg.startFail then
+      -- the game's :Start() errors after the board exists: the hook never gets
+      -- the session back, but the board is still alive in memory (see getgc below)
+      _G.__gcList[#_G.__gcList + 1] = session
+      local ok, err = pcall(FlowModule.new, session)
+      if not ok then print("[sim] session errored in :Start(): " .. tostring(err)) end
+      return session
+    end
+    return FlowModule.new(session)
+  end
   if kind == "blob" then return ConnectModule.new(session) end
   LockModule["MinigameKey(ClassValues)"].Start(session)
   return session
@@ -325,6 +339,7 @@ end
 
 -- The game's constructors (what the hub hooks). They hand back the session they were given.
 FlowModule.new = function(session)
+  if cfg.startFail then error("[FlowClientMinigame] session errored in :Start()") end
   return session
 end
 ConnectModule.new = function(session)

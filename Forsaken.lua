@@ -1760,7 +1760,7 @@ end
 --   2. a session sitting in the FlowInput module (some builds keep it there)
 --   3. a live board reachable from the FlowBoard module table
 --   4. a board reachable from the PuzzleUI / PlayerGui via the module registry
-local function findLiveBoard()
+local function findLiveBoard(deep)
 	if liveBoardStillValid() then return capturedBoard, capturedRenderer end
 	local found, renderer
 
@@ -1798,6 +1798,29 @@ local function findLiveBoard()
 		end
 	end)
 
+	-- Deep search (later retries only): the game can start a Dot puzzle whose
+	-- session errors inside :Start() before our hook stores it. The board may
+	-- still be alive in memory, so look through the executor's object list.
+	if not found and deep then
+		local getgcFn = getgc or (debug and debug.getgc)
+		if type(getgcFn) == "function" then
+			local ok, list = pcall(getgcFn, true)
+			if ok and type(list) == "table" then
+				for _, obj in ipairs(list) do
+					local hit, r = nil, nil
+					pcall(function()
+						if type(obj) ~= "table" then return end
+						if looksLikeBoard(obj) and flowBoardInPlay(obj) then hit = obj
+						elseif type(obj.Board) == "table" and looksLikeBoard(obj.Board) and flowBoardInPlay(obj.Board) then
+							hit = obj.Board; r = obj.Renderer
+						end
+					end)
+					if hit then found = hit; renderer = r; break end
+				end
+			end
+		end
+	end
+
 	if found and not flowBoardInPlay(found) then
 		-- the scan turned up a grid that is already finished — ignore it instead of
 		-- adopting it as "the puzzle on screen"
@@ -1812,30 +1835,6 @@ local function findLiveBoard()
 		return found, renderer
 	end
 
-	-- 4: last resort — ask the game's own module registry for a live session
-	if type(getconnections) == "function" or true then
-		pcall(function()
-			local registry = getgenv().getgc or getgc
-			if type(registry) ~= "function" then return end
-			for _, obj in ipairs(registry(true) or {}) do
-				if type(obj) == "table" and not capturedBoard then
-					if looksLikeBoard(obj) then
-						capturedBoard = obj; genState.board = obj; found = obj
-						print("[D Hub] Live flow board found via getgc")
-						return
-					elseif type(obj.Board) == "table" and looksLikeBoard(obj.Board) then
-						capturedSession = obj
-						capturedBoard = obj.Board
-						capturedRenderer = obj.Renderer
-						genState.board = obj.Board
-						found = obj.Board
-						print("[D Hub] Live flow session found via getgc")
-						return
-					end
-				end
-			end
-		end)
-	end
 	if found then return found, capturedRenderer end
 	return nil
 end
@@ -1873,8 +1872,8 @@ local function solveOpenPuzzle()
 	-- The puzzle UI and the board object do not always appear in the same frame.
 	-- Wait up to ~2 s for the board instead of giving up on the first look.
 	local board, renderer
-	for _ = 1, 20 do
-		board, renderer = findLiveBoard()
+	for attempt = 1, 30 do
+		board, renderer = findLiveBoard(attempt >= 8)
 		if board then break end
 		task.wait(0.1)
 	end
