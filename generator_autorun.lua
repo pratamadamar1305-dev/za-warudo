@@ -2,7 +2,7 @@
 -- it loads the hub, turns on Open Nearest + Auto Solve, then waits. Generators
 -- only exist once a round starts, so it acts when the round map appears.
 -- It prints only when the status changes.
-local HUB_URL = "https://raw.githubusercontent.com/pratamadamar1305-dev/za-warudo/fa4dd608c87f4a2d814f5b3d67b933e7ce1f3c3c/Forsaken.lua"
+local HUB_URL = "https://raw.githubusercontent.com/pratamadamar1305-dev/za-warudo/36b9ad14b6a9de0edd78954fd475268daa17469c/Forsaken.lua"
 if not getgenv().ForsakenDHub then
     loadstring(game:HttpGet(HUB_URL))()
 end
