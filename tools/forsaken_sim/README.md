@@ -54,3 +54,9 @@ each. Last run on this branch (all generators finish unless noted):
 | weak executor (no hookfunction) | not supported; says so in the console |
 | smoke: all 41 boolean features on, killer present | 0 errors in 30 s |
 
+
+`defaults_check.py Forsaken.lua [--farm] [--killer-near]` runs Open Nearest or Auto
+Farm with the hub's default safety settings (killer avoidance on) and prints the
+progress. Open Nearest opens only the nearest generator; Auto Farm takes them
+nearest-first (checked: gen 1, then 2, then 3). With the killer three studs away,
+the hub holds at 0 without error.

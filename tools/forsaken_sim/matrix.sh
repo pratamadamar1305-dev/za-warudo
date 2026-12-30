@@ -16,4 +16,6 @@ run --fail-first 20
 run --ui-first 0.5
 run --module-late 5 --prompt-ready 6
 run --weak
+echo -n "defaults: open nearest, killer far         "; python3 "$here/defaults_check.py" "$script" --count 3 --seconds 20 | grep progress
+echo -n "defaults: auto farm x3, killer far         "; python3 "$here/defaults_check.py" "$script" --farm --count 3 --seconds 200 | grep progress
 python3 "$here/smoke.py" "$script" | sed 's/^/smoke: /'
