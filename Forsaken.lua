@@ -103,12 +103,11 @@ local Config = {
 	SpeedEnabled = false,
 	WalkSpeed = 26,
 	Noclip = false,
-	TpWalk = false,
 	TpWalkSpeed = 30,
 
 	HitboxExpander = false,
 	HitboxSize = 6,
-	AutoBlock = false,
+	AutoBlock = true,       -- ON by default: no setting needed to block
 	AutoBlockRange = 18,   -- reference detection range for working auto-block scripts
 	AutoBlockPing = 0.05,  -- extra lead time before the hit lands (0 - 0.4s)
 	AutoBlockFacing = false, -- optional: only block when the killer faces you (OFF by default —
@@ -1086,24 +1085,6 @@ connections.localRespawn = LocalPlayer.CharacterAdded:Connect(function(char)
 	end
 end)
 
-connections.tpwalk = RunService.Heartbeat:Connect(function()
-	if not Config.TpWalk then return end
-	local hrp = getHRP()
-	local gen = nearestGenerator()
-	if hrp and gen then
-		local target
-		pcall(function() target = gen:GetPivot().Position end)
-		if not target then return end
-		local dir = Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z)
-		local dist = dir.Magnitude
-		if dist > 5 and dist < 400 then
-			local step = math.min(Config.TpWalkSpeed * 0.1, dist - 4)
-			if step > 0 then hrp.CFrame = hrp.CFrame + (dir.Unit * step) end
-		end
-	end
-end)
-
-
 -- ============================================================
 -- GENERATOR SYSTEM (open + Numberlink solver)
 -- ============================================================
@@ -1225,22 +1206,35 @@ local function findMinigameInstance(name, sub)
 	end)
 	return found
 end
+local minigameMissUntil = {}   -- key -> tick() before which we don't look again
+local minigameWarned = {}
 local function getMinigameModule(name, sub)
 	local key = name .. (sub or "")
-	if minigameModules[key] ~= nil then return minigameModules[key] or nil end
+	local cached = minigameModules[key]
+	if cached then return cached end
+	-- A miss is NOT cached forever: the minigame modules may not exist yet when the
+	-- script starts (they load with the round). Caching the miss used to disable the
+	-- flow hook and the module solvers for the rest of the session.
+	if minigameMissUntil[key] and tick() < minigameMissUntil[key] then return nil end
 	local mod
 	local inst = findMinigameInstance(name, sub)
 	if inst then pcall(function() mod = require(inst) end) end
-	minigameModules[key] = mod or false
 	if mod then
+		minigameModules[key] = mod
+		minigameMissUntil[key] = nil
 		print("[D Hub] Minigame module loaded: " .. name .. (sub and ("." .. sub) or "") .. "  <- " .. fullName(inst))
 	else
-		warn("[D Hub] Minigame module not found: " .. name .. (sub and ("." .. sub) or ""))
+		minigameMissUntil[key] = tick() + 2
+		if not minigameWarned[key] then
+			minigameWarned[key] = true
+			warn("[D Hub] Minigame module not found yet: " .. name .. (sub and ("." .. sub) or "") .. " (will keep looking)")
+		end
 	end
 	return mod
 end
 local function resetMinigameModules()
 	minigameModules = {}
+	minigameMissUntil = {}
 	genState.solver = nil
 end
 
@@ -1553,7 +1547,7 @@ local function hookAllMinigames()
 	if type(hookfunction) ~= "function" then
 		if not sessionHookWarned then
 			sessionHookWarned = true
-			warn("[D Hub] This executor has no hookfunction — minigame sessions will be discovered by scanning instead (Flow still works).")
+			warn("[D Hub] This executor has no hookfunction. Generator auto-solve needs hookfunction (or getgc) to read the open puzzle, so solving will NOT work here.")
 		end
 		return false
 	end
@@ -1636,7 +1630,7 @@ local function hookFlowInput()
 		-- module scan / getgc routes in findLiveBoard(), so this is not fatal.
 		if not flowHookWarned then
 			flowHookWarned = true
-			warn("[D Hub] No hookfunction on this executor — the solver will look the board up directly instead.")
+			warn("[D Hub] No hookfunction on this executor: the Dot Numberlink board cannot be read, so auto-solve will NOT work here. Use an executor with hookfunction.")
 		end
 		flowHookAttempted = true -- don't retry every frame; the hook is NOT installed
 		return false
@@ -1645,7 +1639,17 @@ local function hookFlowInput()
 		local original = flowInput.new
 		if type(original) ~= "function" then error("FlowInput.new missing") end
 		hookfunction(original, function(...)
-			local session = original(...)
+			-- Run the game's constructor under xpcall so that, if the game's own
+			-- :Start() errors, we print the FULL message and traceback. The error is
+			-- re-raised unchanged, so the game behaves exactly as without the hub.
+			local out = table.pack(xpcall(original, function(e)
+				local msg = tostring(e)
+				local tb = (debug and debug.traceback) and debug.traceback(msg, 2) or msg
+				warn("[D Hub] game Dot minigame error: " .. tb)
+				return e
+			end, ...))
+			if not out[1] then error(out[2], 0) end
+			local session = out[2]
 			pcall(function()
 				if session and captureSession(session) then
 					print("[D Hub] Flow board captured through the hook (size " .. tostring(capturedBoard.Size) .. ")")
@@ -1747,7 +1751,7 @@ end
 --   2. a session sitting in the FlowInput module (some builds keep it there)
 --   3. a live board reachable from the FlowBoard module table
 --   4. a board reachable from the PuzzleUI / PlayerGui via the module registry
-local function findLiveBoard()
+local function findLiveBoard(deep)
 	if liveBoardStillValid() then return capturedBoard, capturedRenderer end
 	local found, renderer
 
@@ -1785,6 +1789,29 @@ local function findLiveBoard()
 		end
 	end)
 
+	-- Deep search (later retries only): the game can start a Dot puzzle whose
+	-- session errors inside :Start() before our hook stores it. The board may
+	-- still be alive in memory, so look through the executor's object list.
+	if not found and deep then
+		local getgcFn = getgc or (debug and debug.getgc)
+		if type(getgcFn) == "function" then
+			local ok, list = pcall(getgcFn, true)
+			if ok and type(list) == "table" then
+				for _, obj in ipairs(list) do
+					local hit, r = nil, nil
+					pcall(function()
+						if type(obj) ~= "table" then return end
+						if looksLikeBoard(obj) and flowBoardInPlay(obj) then hit = obj
+						elseif type(obj.Board) == "table" and looksLikeBoard(obj.Board) and flowBoardInPlay(obj.Board) then
+							hit = obj.Board; r = obj.Renderer
+						end
+					end)
+					if hit then found = hit; renderer = r; break end
+				end
+			end
+		end
+	end
+
 	if found and not flowBoardInPlay(found) then
 		-- the scan turned up a grid that is already finished — ignore it instead of
 		-- adopting it as "the puzzle on screen"
@@ -1799,30 +1826,6 @@ local function findLiveBoard()
 		return found, renderer
 	end
 
-	-- 4: last resort — ask the game's own module registry for a live session
-	if type(getconnections) == "function" or true then
-		pcall(function()
-			local registry = getgenv().getgc or getgc
-			if type(registry) ~= "function" then return end
-			for _, obj in ipairs(registry(true) or {}) do
-				if type(obj) == "table" and not capturedBoard then
-					if looksLikeBoard(obj) then
-						capturedBoard = obj; genState.board = obj; found = obj
-						print("[D Hub] Live flow board found via getgc")
-						return
-					elseif type(obj.Board) == "table" and looksLikeBoard(obj.Board) then
-						capturedSession = obj
-						capturedBoard = obj.Board
-						capturedRenderer = obj.Renderer
-						genState.board = obj.Board
-						found = obj.Board
-						print("[D Hub] Live flow session found via getgc")
-						return
-					end
-				end
-			end
-		end)
-	end
 	if found then return found, capturedRenderer end
 	return nil
 end
@@ -1857,7 +1860,14 @@ local function solveOpenPuzzle()
 	local function restorePhase()
 		if genState.phase == "solving" then genState.phase = previousPhase ~= "solving" and previousPhase or "idle" end
 	end
-	local board, renderer = findLiveBoard()
+	-- The puzzle UI and the board object do not always appear in the same frame.
+	-- Wait up to ~2 s for the board instead of giving up on the first look.
+	local board, renderer
+	for attempt = 1, 30 do
+		board, renderer = findLiveBoard(attempt >= 8)
+		if board then break end
+		task.wait(0.1)
+	end
 	if not board then
 		genState.lastError = "no live board found (executor may not support hookfunction)"
 		warn("[D Hub] " .. genState.lastError)
@@ -2686,13 +2696,13 @@ local function sessionAlive(kind)
 			alive = puzzleGuiOpen()
 		elseif kind == "gear" then
 			if s.Ended == true then alive = false; return end
-			-- Gears count is a hint, not proof. If the attribute is missing or
-			-- unreadable (nil) we must NOT declare a live gear session dead, or the
-			-- gear solver never runs at all on that build. Only a definite 0 does.
-			local hasGears = true
-			local okG, raw = pcall(function() return LocalPlayer:GetAttribute("Gears") end)
-			if okG and type(raw) == "number" and raw <= 0 then hasGears = false end
-			alive = puzzleGuiOpen() and hasGears
+			-- The gear window being open is what makes this session live. Do NOT
+			-- also require gears in hand: a freshly opened gear generator starts
+			-- with 0 gears (the collector fetches them AFTER the window is up), and
+			-- dropping the session at that moment threw away the only handle to the
+			-- open puzzle, so the solver never ran and the generator was abandoned.
+			-- Running out of gears is handled by the solve loop (it re-collects).
+			alive = puzzleGuiOpen()
 		elseif kind == "blob" then
 			local board = s.Board
 			if not board then alive = false; return end
@@ -3056,7 +3066,9 @@ connections.genautoopen = RunService.Heartbeat:Connect(function()
 			warn("[D Hub] " .. genState.lastError)
 		end
 		local okRun = ok and err
-		if not okRun then genRetryAt[entry.obj] = tick() + 4 end
+		-- Cool down when the run failed OR the puzzle is still open but nothing could
+		-- solve it: re-pressing the prompt every frame in that state is pure spam.
+		if not okRun or puzzleGuiOpen() then genRetryAt[entry.obj] = tick() + 6 end
 		genBusy = false
 	end)
 end)
@@ -3064,12 +3076,16 @@ end)
 -- Solve whatever puzzle is on screen, whenever it appears — even if the player
 -- opened the generator themselves. This is the "solution can be set for how many
 -- seconds" feature: the delay between cells is GenStepDelay.
+local lastAutoSolveTry = -math.huge
 connections.genautosolve = RunService.Heartbeat:Connect(function()
 	if not Config.GenAutoSolve then return end
 	-- genBusy is the single re-entrancy guard; a stale phase must never block us,
 	-- otherwise auto-solve works once and then silently stops forever.
 	if genBusy then return end
 	if not puzzleGuiOpen() then return end
+	-- throttle: a puzzle we cannot read must not trigger a full board scan every frame
+	if tick() - lastAutoSolveTry < 0.75 then return end
+	lastAutoSolveTry = tick()
 	genBusy = true
 	task.spawn(function()
 		local ok, err = pcall(function()
@@ -4070,15 +4086,6 @@ add(MovementTab, "CreateToggle", {
 		Config.Noclip = v
 		if not v then restoreNoclip() end
 	end,
-})
-add(MovementTab, "CreateToggle", {
-	Name = "TP Walk to Generator", CurrentValue = false, Flag = "TpWalk",
-	Callback = function(v) Config.TpWalk = v end,
-})
-add(MovementTab, "CreateSlider", {
-	Name = "TP Walk Speed", Range = {10, 60}, Increment = 1, Suffix = " sps",
-	CurrentValue = Config.TpWalkSpeed, Flag = "TpWalkSpeed",
-	Callback = function(v) Config.TpWalkSpeed = v end,
 })
 add(MovementTab, "CreateToggle", {
 	Name = "Infinite Stamina", CurrentValue = false, Flag = "InfiniteStamina",
