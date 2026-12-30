@@ -35,10 +35,14 @@ local function makeGenerator(i, pos)
   gens[#gens + 1] = g
   return g
 end
-for i = 1, cfg.count do makeGenerator(i, V3(12 + 15 * (i - 1), 5, 0)) end
+-- generators appear when a round starts (cfg.spawnLate seconds in); the lobby has none
+local function spawnRoundGenerators()
+  for i = 1, cfg.count do makeGenerator(i, V3(12 + 15 * (i - 1), 5, 0)) end
+end
+if not cfg.spawnLate then spawnRoundGenerators() end
 _G.__gens = gens
-_G.__gen = gens[1].gen
-_G.__prompt = gens[1].prompt
+_G.__gen = gens[1] and gens[1].gen
+_G.__prompt = gens[1] and gens[1].prompt
 
 -- Minigame modules at the paths the hub uses -------------------------------
 local Systems = newInst("Folder", "Systems", RS)
@@ -343,6 +347,10 @@ end
 
 _G.__worldTick = function()
   local now = _G.__frameTimeGetter()
+  if cfg.spawnLate and not _G.__roundStarted and now >= cfg.spawnLate then
+    _G.__roundStarted = true
+    spawnRoundGenerators()
+  end
   for _, g in ipairs(gens) do
     if g.session and not g.session.counted and boardDone(g.session.Board) then
       if cfg.debug then print(string.format("[sim] t=%.2f done gen%d layer%d", now, g.id, g.layer + 1)) end
