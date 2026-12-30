@@ -107,7 +107,7 @@ local Config = {
 
 	HitboxExpander = false,
 	HitboxSize = 6,
-	AutoBlock = false,
+	AutoBlock = true,       -- ON by default: no setting needed to block
 	AutoBlockRange = 18,   -- reference detection range for working auto-block scripts
 	AutoBlockPing = 0.05,  -- extra lead time before the hit lands (0 - 0.4s)
 	AutoBlockFacing = false, -- optional: only block when the killer faces you (OFF by default —
