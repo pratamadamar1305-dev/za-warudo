@@ -103,7 +103,6 @@ local Config = {
 	SpeedEnabled = false,
 	WalkSpeed = 26,
 	Noclip = false,
-	TpWalk = false,
 	TpWalkSpeed = 30,
 
 	HitboxExpander = false,
@@ -1085,24 +1084,6 @@ connections.localRespawn = LocalPlayer.CharacterAdded:Connect(function(char)
 		end)
 	end
 end)
-
-connections.tpwalk = RunService.Heartbeat:Connect(function()
-	if not Config.TpWalk then return end
-	local hrp = getHRP()
-	local gen = nearestGenerator()
-	if hrp and gen then
-		local target
-		pcall(function() target = gen:GetPivot().Position end)
-		if not target then return end
-		local dir = Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z)
-		local dist = dir.Magnitude
-		if dist > 5 and dist < 400 then
-			local step = math.min(Config.TpWalkSpeed * 0.1, dist - 4)
-			if step > 0 then hrp.CFrame = hrp.CFrame + (dir.Unit * step) end
-		end
-	end
-end)
-
 
 -- ============================================================
 -- GENERATOR SYSTEM (open + Numberlink solver)
@@ -4095,15 +4076,6 @@ add(MovementTab, "CreateToggle", {
 		Config.Noclip = v
 		if not v then restoreNoclip() end
 	end,
-})
-add(MovementTab, "CreateToggle", {
-	Name = "TP Walk to Generator", CurrentValue = false, Flag = "TpWalk",
-	Callback = function(v) Config.TpWalk = v end,
-})
-add(MovementTab, "CreateSlider", {
-	Name = "TP Walk Speed", Range = {10, 60}, Increment = 1, Suffix = " sps",
-	CurrentValue = Config.TpWalkSpeed, Flag = "TpWalkSpeed",
-	Callback = function(v) Config.TpWalkSpeed = v end,
 })
 add(MovementTab, "CreateToggle", {
 	Name = "Infinite Stamina", CurrentValue = false, Flag = "InfiniteStamina",
