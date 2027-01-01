@@ -13,6 +13,7 @@ local runService = game:GetService("RunService")
 local virtualInputManager = game:GetService("VirtualInputManager")
 local virtualUser = game:GetService("VirtualUser")
 local httpService = game:GetService("HttpService")
+local workspaceService = workspace
 
 -- State.
 local State = {
@@ -36,6 +37,7 @@ local State = {
 	LastEnergyScan = 0,
 	LastGcScan = 0,
 	SprintButton = nil,
+	SprintButtonScanAt = 0,
 	Diagnostics = { energyTargets = 0, sprintAssist = false },
 }
 
@@ -66,6 +68,7 @@ local CONFIG = {
 	BodyScanInterval = 0.35,
 	BodyScanRadius = 40,
 	ReportInterval = 1.5,
+	ButtonScanInterval = 0.6,
 	EspColor = Color3.fromRGB(120, 220, 255),
 	EnergyScanInterval = 1.5,
 	GcScanInterval = 2.5,
@@ -216,8 +219,18 @@ local function resolveBodyPart()
 	if origin then
 		local okPivot, pivot = pcall(function() return character:GetPivot() end)
 		if okPivot and pivot then origin = pivot.Position end
+		local params = nil
+		if OverlapParams ~= nil then
+			local okParams, created = pcall(function()
+				return OverlapParams.new()
+			end)
+			if okParams and type(created) ~= "string" then params = created end
+		end
 		local okParts, parts = pcall(function()
-			return workspace:GetPartBoundsInRadius(origin, CONFIG.BodyScanRadius, OverlapParams.new())
+			if params then
+				return workspaceService:GetPartBoundsInRadius(origin, CONFIG.BodyScanRadius, params)
+			end
+			return workspaceService:GetPartBoundsInRadius(origin, CONFIG.BodyScanRadius)
 		end)
 		if okParts and type(parts) == "table" then
 			for _, part in ipairs(parts) do
@@ -278,8 +291,8 @@ local function getBodyPart()
 	return resolveBodyPart()
 end
 
-local function currentSpeed()
-	local part = getBodyPart()
+local function currentSpeed(part)
+	part = part or getBodyPart()
 	if not part then return 0 end
 	local vx, vz = velocityOf(part)
 	return math.sqrt(vx * vx + vz * vz)
@@ -618,13 +631,11 @@ local function applyBoost(multiplier)
 		-- first frame after toggling on: this speed is still the un-boosted one
 		baseline = speed
 		State.BaseSpeed = speed
-	else
-		-- keep learning the true pedal speed while boosting (slow, upward only)
-		if speed < baseline then
-			baseline = baseline + (speed - baseline) * CONFIG.BaseSpeedAlpha * 0.5
-			if baseline < CONFIG.BoostMinSpeed then baseline = CONFIG.BoostMinSpeed end
-			State.BaseSpeed = baseline
-		end
+	elseif speed > baseline then
+		-- the baseline may only rise: a game-side slowdown must never be able
+		-- to drag the multiplier target down with it
+		baseline = baseline + (speed - baseline) * CONFIG.BaseSpeedAlpha
+		State.BaseSpeed = baseline
 	end
 
 	local wanted = math.min(baseline * multiplier, CONFIG.MaxBoostSpeed)
@@ -634,7 +645,11 @@ local function applyBoost(multiplier)
 	local maxStep = math.max(1, baseline * CONFIG.BoostStepRatio)
 	if delta > maxStep then delta = maxStep end
 
-	return applyTargetSpeed(speed + delta, 1, nil, part)
+	local ok = applyTargetSpeed(speed + delta, 1, nil, part)
+	if ok then
+		State.LastAssistAt = os.clock()
+	end
+	return ok
 end
 
 -- GUI activation for queue / lock in / vote / sprint.
@@ -685,6 +700,11 @@ local function findSprintButton()
 		local ok, inside = pcall(function() return cached:IsDescendantOf(playerGui) end)
 		if ok and inside then return cached end
 	end
+
+	-- throttled: a full PlayerGui walk every frame is too heavy on mobile
+	local now = os.clock()
+	if now - State.SprintButtonScanAt < CONFIG.ButtonScanInterval then return nil end
+	State.SprintButtonScanAt = now
 	State.SprintButton = nil
 
 	for _, descendant in ipairs(playerGui:GetDescendants()) do
@@ -1165,20 +1185,20 @@ createElement(miscTab, "CreateButton", {
 notify("Velo Hub", "Loaded — mobile build", 4)
 
 -- Loops.
-local function isRolling()
+local function isRolling(part)
 	local _, humanoid = getCharacter()
 	if not humanoid or humanoid.Health <= 0 then return false end
-	return currentSpeed() > CONFIG.BoostMinSpeed
+	return currentSpeed(part) > CONFIG.BoostMinSpeed
 end
 
 local function heartbeat()
-	local speed = currentSpeed()
-	local rolling = isRolling()
+	local body = getBodyPart()
+	local speed = currentSpeed(body)
+	local rolling = isRolling(body)
 	local boosting = Features.SpeedMultiplier > 1
 
-	-- Rolling baseline: smoothed and nudged up fast, eased down slowly, so a
-	-- single slow frame does not drag the Speed Multiplier target with it.
-	-- Baseline: only learn from frames the script is not driving. A write we
+	-- Rolling baseline: smoothed and nudged up fast, eased down slowly.
+	-- Only learn from frames the script is not driving. A write we
 	-- just made counts as script-driven for BaseSpeedHold seconds after it.
 	local driven = (os.clock() - State.LastAssistAt <= CONFIG.BaseSpeedHold) or boosting
 	if rolling and not Features.AutoSprint and not driven then

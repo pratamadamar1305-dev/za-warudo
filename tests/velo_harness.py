@@ -265,7 +265,7 @@ workspace = {
 }
 __worldParts = { bikeSeat }
 function __registerWorldPart(part) table.insert(__worldParts, part) end
-OverlapParams = { new = function() return {} end }
+OverlapParams = setmetatable({}, { __index = { new = function() return { __overlap = true } end } })
 
 -- Rayfield mock.
 local rayfieldCalls = {}
