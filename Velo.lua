@@ -21,7 +21,10 @@ local State = {
 	ButtonCooldown = {},
 	EspMarkers = {},
 	HeldKeys = {},
+	BaseSpeed = 0,
 	PedalPeak = 0,
+	LastAssistAt = 0,
+	VelocityPart = nil,
 	SprintTarget = 0,
 	SprintAssist = false,
 	SprintTapped = false,
@@ -52,6 +55,10 @@ local CONFIG = {
 	SprintSpeedMin = 4,
 	MaxBoostSpeed = 420,
 	BoostSmooth = 0.35,
+	BoostStepRatio = 0.18,
+	BoostMinSpeed = 3,
+	BaseSpeedAlpha = 0.06,
+	BaseSpeedHold = 0.5,
 	EspColor = Color3.fromRGB(120, 220, 255),
 	EnergyScanInterval = 1.5,
 	GcScanInterval = 2.5,
@@ -130,10 +137,79 @@ local function getCharacter()
 	return character, humanoid, rootPart
 end
 
-local function horizontalSpeed(rootPart)
-	if not rootPart then return 0 end
-	local velocity = rootPart.AssemblyLinearVelocity
-	return Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+local function velocityOf(basePart)
+	if not basePart then return 0, 0, 0, nil end
+	local ok, velocity = pcall(function()
+		return basePart.AssemblyLinearVelocity
+	end)
+	if ok and type(velocity) == "Vector3" then
+		return velocity.X, velocity.Z, velocity.Y, velocity
+	end
+	ok, velocity = pcall(function()
+		return basePart.Velocity
+	end)
+	if ok and type(velocity) == "Vector3" then
+		return velocity.X, velocity.Z, velocity.Y, velocity
+	end
+	return 0, 0, 0, nil
+end
+
+-- The bike, not the character, is the body that actually moves.
+local function getBodyPart()
+	local character, humanoid = getCharacter()
+	if not character then return nil end
+
+	local seat = humanoid and humanoid.SeatPart
+	if seat and seat:IsA("BasePart") then return seat end
+
+	local current = State.VelocityPart
+	if current and current.Parent then
+		local ok, inside = pcall(function() return current:IsDescendantOf(character) end)
+		local _, _, _, velocity = velocityOf(current)
+		if ok and inside and velocity and velocity.Magnitude > 0 then return current end
+	end
+
+	local ok, vehicleSeat = pcall(function()
+		return character:FindFirstChildWhichIsA("VehicleSeat", true)
+	end)
+	if ok and vehicleSeat and vehicleSeat:IsA("BasePart") then
+		State.VelocityPart = vehicleSeat
+		return vehicleSeat
+	end
+
+	local parts = {}
+	local okParts, descendants = pcall(function()
+		return character:GetDescendants()
+	end)
+	if okParts then
+		for _, descendant in ipairs(descendants) do
+			if descendant:IsA("BasePart") then
+				table.insert(parts, descendant)
+			end
+		end
+	end
+	if #parts == 0 then
+		local root = character.PrimaryPart or character:FindFirstChild("HumanoidRootPart")
+		return root
+	end
+
+	local best, bestSpeed = parts[1], -1
+	for _, part in ipairs(parts) do
+		local _, _, _, velocity = velocityOf(part)
+		local magnitude = velocity and velocity.Magnitude or 0
+		if magnitude > bestSpeed then
+			best, bestSpeed = part, magnitude
+		end
+	end
+	State.VelocityPart = best
+	return best
+end
+
+local function currentSpeed()
+	local part = getBodyPart()
+	if not part then return 0 end
+	local vx, vz = velocityOf(part)
+	return math.sqrt(vx * vx + vz * vz)
 end
 
 local function dispatchKey(down, keyCode)
@@ -416,33 +492,66 @@ local function enforceEnergy()
 end
 
 -- Movement shaping: only while already rolling.
-local function applyTargetSpeed(wanted, smooth, maxStep)
-	local _, _, rootPart = getCharacter()
-	if not rootPart then return end
-	local velocity = rootPart.AssemblyLinearVelocity
-	local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
-	local speed = horizontal.Magnitude
-	if speed < CONFIG.SprintSpeedMin then return end
+local function applyTargetSpeed(wanted, smooth, maxStep, part)
+	part = part or getBodyPart()
+	if not part then return false end
+	local vx, vz, vy, velocity = velocityOf(part)
+	if not velocity then return false end
+	local speed = math.sqrt(vx * vx + vz * vz)
+	if speed < CONFIG.BoostMinSpeed then return false end
 
 	wanted = math.min(wanted, CONFIG.MaxBoostSpeed)
-	if speed >= wanted then return end
+	if speed >= wanted then return false end
 
-	local direction = horizontal / speed
+	local unit = speed > 0 and (vx / speed) or 0
+	local unitZ = speed > 0 and (vz / speed) or 1
 	local delta = (wanted - speed) * (smooth or CONFIG.BoostSmooth)
 	if maxStep and delta > maxStep then delta = maxStep end
-	rootPart.AssemblyLinearVelocity = Vector3.new(
-		velocity.X + direction.X * delta,
-		velocity.Y,
-		velocity.Z + direction.Z * delta
-	)
+
+	local ok = pcall(function()
+		part.AssemblyLinearVelocity = Vector3.new(
+			velocity.X + unit * delta,
+			velocity.Y,
+			velocity.Z + unitZ * delta
+		)
+	end)
+	if not ok then
+		ok = pcall(function()
+			part.Velocity = Vector3.new(
+				velocity.X + unit * delta,
+				velocity.Y,
+				velocity.Z + unitZ * delta
+			)
+		end)
+	end
+	if ok then
+		State.LastAssistAt = os.clock()
+	end
+	return ok
 end
 
+-- Speed Multiplier: compared against the rolling baseline, never against the
+-- current speed, so it cannot chase its own decay and stall.
 local function applyBoost(multiplier)
-	local _, _, rootPart = getCharacter()
-	if not rootPart then return end
-	local speed = horizontalSpeed(rootPart)
-	if speed < CONFIG.SprintSpeedMin then return end
-	applyTargetSpeed(speed * multiplier)
+	local part = getBodyPart()
+	if not part then return false end
+	local speed = currentSpeed()
+	if speed < CONFIG.BoostMinSpeed then return false end
+
+	local baseline = State.BaseSpeed
+	if baseline <= 0 then
+		baseline = speed
+		State.BaseSpeed = speed
+	end
+
+	local wanted = math.min(baseline * multiplier, CONFIG.MaxBoostSpeed)
+	if speed >= wanted then return false end
+
+	local delta = (wanted - speed) * CONFIG.BoostSmooth
+	local maxStep = math.max(1, baseline * CONFIG.BoostStepRatio)
+	if delta > maxStep then delta = maxStep end
+
+	return applyTargetSpeed(speed + delta, 1, nil, part)
 end
 
 -- GUI activation for queue / lock in / vote / sprint.
@@ -551,7 +660,7 @@ local function updateSprint(rolling, speed)
 	end
 
 	if not State.SprintAssist and now - State.SprintWatchStart >= CONFIG.SprintDetectWindow then
-		local baseline = State.PedalPeak
+		local baseline = State.BaseSpeed
 		if baseline > CONFIG.SprintSpeedMin and speed <= baseline * CONFIG.SprintDetectRatio then
 			State.SprintAssist = true
 			State.Diagnostics.sprintAssist = true
@@ -560,11 +669,14 @@ local function updateSprint(rolling, speed)
 	end
 
 	if State.SprintAssist then
+		-- holding the assist counts as "script is driving", so the baseline
+		-- is not re-learned from the speed the assist itself produced
+		State.LastAssistAt = os.clock()
 		-- Target is a floor that only ever rises, so a game-side slowdown
 		-- cannot drag the target down with it.
-		local candidate = State.PedalPeak * CONFIG.SprintAssistMultiplier
+		local candidate = State.BaseSpeed * CONFIG.SprintAssistMultiplier
 		if candidate > State.SprintTarget then State.SprintTarget = candidate end
-		if State.SprintTarget > CONFIG.SprintSpeedMin then
+		if State.SprintTarget > CONFIG.BoostMinSpeed then
 			applyTargetSpeed(State.SprintTarget, CONFIG.SprintAssistSmooth, CONFIG.SprintAssistMaxStep)
 		end
 	end
@@ -707,6 +819,9 @@ createElement(ridingTab, "CreateSlider", {
 	Flag = "SpeedMultiplier",
 	Callback = function(value)
 		Features.SpeedMultiplier = tonumber(value) or 1
+		State.BaseSpeed = 0
+		State.PedalPeak = 0
+		State.SprintTarget = 0
 	end,
 }, {
 	name = "Speed Multiplier",
@@ -717,6 +832,9 @@ createElement(ridingTab, "CreateSlider", {
 	flag = "SpeedMultiplier",
 	callback = function(value)
 		Features.SpeedMultiplier = tonumber(value) or 1
+		State.BaseSpeed = 0
+		State.PedalPeak = 0
+		State.SprintTarget = 0
 	end,
 })
 
@@ -959,28 +1077,37 @@ notify("Velo Hub", "Loaded — mobile build", 4)
 
 -- Loops.
 local function isRolling()
-	local _, humanoid, rootPart = getCharacter()
-	if not humanoid or not rootPart or humanoid.Health <= 0 then return false end
-	return horizontalSpeed(rootPart) > CONFIG.SprintSpeedMin
+	local _, humanoid = getCharacter()
+	if not humanoid or humanoid.Health <= 0 then return false end
+	return currentSpeed() > CONFIG.BoostMinSpeed
 end
 
 local function heartbeat()
-	local _, _, rootPart = getCharacter()
-	local speed = horizontalSpeed(rootPart)
+	local speed = currentSpeed()
 	local rolling = isRolling()
+	local boosting = Features.SpeedMultiplier > 1
 
-	if Features.SpeedMultiplier > 1 then
+	-- Rolling baseline: smoothed and nudged up fast, eased down slowly, so a
+	-- single slow frame does not drag the Speed Multiplier target with it.
+	local assistIdle = os.clock() - State.LastAssistAt > CONFIG.BaseSpeedHold
+	if rolling and not boosting and not Features.AutoSprint and assistIdle then
+		local baseline = State.BaseSpeed
+		if baseline <= 0 then
+			baseline = speed
+		else
+			local alpha = speed > baseline and CONFIG.BaseSpeedAlpha * 3 or CONFIG.BaseSpeedAlpha
+			baseline = baseline + (speed - baseline) * alpha
+		end
+		State.BaseSpeed = baseline
+		if speed > State.PedalPeak then State.PedalPeak = speed end
+	end
+
+	if boosting then
 		applyBoost(Features.SpeedMultiplier)
 	end
 
 	if Features.InfiniteEnergy then
 		enforceEnergy()
-	end
-
-	-- Pedal baseline: highest speed seen while neither sprint nor boost is active.
-	-- It never decays inside a ride, so it cannot be dragged down by a slow patch.
-	if rolling and not Features.AutoSprint and Features.SpeedMultiplier <= 1 then
-		if speed > State.PedalPeak then State.PedalPeak = speed end
 	end
 
 	updateSprint(rolling, speed)
@@ -1043,7 +1170,9 @@ task.spawn(function()
 	local player = playersService.LocalPlayer or playersService:GetPropertyChangedSignal("LocalPlayer"):Wait()
 	waitForChild(player, "PlayerGui", 10)
 	player.CharacterAdded:Connect(function()
+		State.BaseSpeed = 0
 		State.PedalPeak = 0
+		State.VelocityPart = nil
 		resetSprintAssist()
 		State.SprintButton = nil
 		State.EnergyTargets = {}
