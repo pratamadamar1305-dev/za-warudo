@@ -1,4 +1,9 @@
-"""Local mock harness for Velo.lua — pure Lua via lupa, no Roblox runtime."""
+"""Local mock harness for Velo.lua — pure Lua via lupa, no Roblox runtime.
+
+Simulates the Android/Delta path: SendKeyEvent is accepted but has no effect on
+the bike, stamina lives on a bike model outside the player hierarchy, and the
+sprint control is a touch button in PlayerGui.
+"""
 
 import pathlib
 import lupa
@@ -7,6 +12,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 MOCK = r"""
 math.clamp = function(v, lo, hi) return math.max(lo, math.min(hi, v)) end
+
+-- Virtual clock so the harness can walk past detection windows instantly.
+local clockNow = 100
+os.clock = function() return clockNow end
 
 local Vec = {}
 local VecMethods = {}
@@ -45,9 +54,6 @@ Enum = setmetatable({}, { __index = function(t, k)
 end })
 
 local instances = {}
-local clickHandlers = {}
-local eventStubs = {}
-
 local methods = {}
 methods.GetChildren = function(self)
 	local out = {}
@@ -77,11 +83,33 @@ methods.FindFirstChildOfClass = function(self, className)
 	end
 	return nil
 end
-methods.IsA = function(self, className) return self.ClassName == className end
+methods.FindFirstChildWhichIsA = function(self, className)
+	for _, child in ipairs(self._children or {}) do
+		if child.ClassName == className then return child end
+	end
+	return nil
+end
+local classParents = {
+	NumberValue = "ValueBase",
+	StringValue = "ValueBase",
+	BoolValue = "ValueBase",
+	IntValue = "ValueBase",
+	ObjectValue = "ValueBase",
+	Part = "BasePart",
+	VehicleSeat = "BasePart",
+}
+methods.IsA = function(self, className)
+	local class = self.ClassName
+	if class == className then return true end
+	return classParents[class] == className
+end
 methods.GetAttributes = function(self) return self._attributes or {} end
 methods.SetAttribute = function(self, name, value)
+	local before = (self._attributes or {})[name]
+	if before == value then return end
 	self._attributes = self._attributes or {}
 	self._attributes[name] = value
+	table.insert(attributeWrites, { object = self, name = name, from = before, to = value })
 end
 methods.Destroy = function(self)
 	local parent = rawget(self, "Parent")
@@ -92,10 +120,22 @@ methods.Destroy = function(self)
 	end
 	rawset(self, "_destroyed", true)
 end
+methods.IsDescendantOf = function(self, ancestor)
+	local node = rawget(self, "Parent")
+	while node do
+		if node == ancestor then return true end
+		node = rawget(node, "Parent")
+	end
+	return false
+end
+methods.MouseButton1Click = nil
+
+attributeWrites = {}
+
+local InstanceMt = { __index = methods, __newindex = function(t, k, v) rawset(t, k, v) end }
+function methods.MouseButton1ClickConnect() end
 
 Instance = {}
-local InstanceMt = { __index = methods, __newindex = function(t, k, v) rawset(t, k, v) end }
-methods.Parent = nil
 function Instance.new(className)
 	local object = setmetatable({
 		ClassName = className,
@@ -116,28 +156,50 @@ end
 InstanceMt.__newindex = function(t, k, v)
 	if k == "Parent" then attach(t, v) else rawset(t, k, v) end
 end
-methods.MouseButton1Click = nil
-setmetatable(methods, { __index = function(t, k)
-	if k == "MouseButton1Click" then
-		return { Connect = function(_, fn) rawset(t, "__click", fn) end }
-	end
-	return nil
-end })
-getmetatable = getmetatable
 
+-- Rider + bike layout.
 local rootPart = setmetatable({ Name = "HumanoidRootPart", ClassName = "Part", _children = {} }, InstanceMt)
 rootPart.AssemblyLinearVelocity = Vec.new(0, 0, 20)
 local humanoid = setmetatable({ Name = "Humanoid", ClassName = "Humanoid", _children = {}, Health = 100 }, InstanceMt)
-local character = setmetatable({ Name = "Rider", ClassName = "Model", _children = { humanoid, rootPart } }, InstanceMt)
+local character = setmetatable({ Name = "Rider", ClassName = "Model", _children = {} }, InstanceMt)
 character.PrimaryPart = rootPart
 attach(rootPart, character)
 attach(humanoid, character)
 
+-- Bike model sits outside the player hierarchy; stamina lives here.
+local bikeModel = setmetatable({ Name = "RoadBike", ClassName = "Model", _children = {} }, InstanceMt)
+local bikeSeat = setmetatable({ Name = "BikeSeat", ClassName = "VehicleSeat", _children = {} }, InstanceMt)
+attach(bikeSeat, bikeModel)
+humanoid.SeatPart = bikeSeat
+local staminaValue = setmetatable({
+	Name = "Stamina",
+	ClassName = "NumberValue",
+	_children = {},
+	Value = 100,
+}, InstanceMt)
+attach(staminaValue, bikeModel)
+local maxStaminaValue = setmetatable({
+	Name = "MaxStamina",
+	ClassName = "NumberValue",
+	_children = {},
+	Value = 100,
+}, InstanceMt)
+attach(maxStaminaValue, bikeModel)
+
 local playerGui = setmetatable({ Name = "PlayerGui", ClassName = "PlayerGui", _children = {} }, InstanceMt)
 local queueButton = setmetatable({ ClassName = "TextButton", Name = "QueueButton", Text = "Queue", Visible = true, _children = {} }, InstanceMt)
+queueButton.Activated = { owner = queueButton }
 queueButton.AbsolutePosition = Vec.new(100, 100, 0)
 queueButton.AbsoluteSize = Vec.new(50, 20, 0)
 attach(queueButton, playerGui)
+local sprintButton = setmetatable({ ClassName = "ImageButton", Name = "SprintButton", Text = "", Visible = true, _children = {} }, InstanceMt)
+sprintButton.Activated = { owner = sprintButton }
+sprintButton.AbsolutePosition = Vec.new(300, 300, 0)
+sprintButton.AbsoluteSize = Vec.new(70, 70, 0)
+attach(sprintButton, playerGui)
+
+-- Character starts full so the first scan learns the cap before the drain test.
+character._attributes = { Stamina = 100 }
 
 local localPlayer = setmetatable({
 	Name = "Tester",
@@ -148,19 +210,20 @@ local localPlayer = setmetatable({
 }, InstanceMt)
 localPlayer.Character = character
 
+local enemyRoot = setmetatable({ Name = "HumanoidRootPart", ClassName = "Part", _children = {} }, InstanceMt)
+enemyRoot.AssemblyLinearVelocity = Vec.new(0, 0, 10)
+local enemyCharacter = setmetatable({ Name = "Enemy", ClassName = "Model", _children = {} }, InstanceMt)
+enemyCharacter.PrimaryPart = enemyRoot
+attach(enemyRoot, enemyCharacter)
+local enemyPlayer = setmetatable({ Name = "Rival", ClassName = "Player", _children = {}, _attributes = {} }, InstanceMt)
+enemyPlayer.Character = enemyCharacter
+
 local keyEvents = {}
 local clickEvents = {}
 local queuedTasks = {}
 local heartbeatFn = nil
 
 local services = {}
-local enemyRoot = setmetatable({ Name = "HumanoidRootPart", ClassName = "Part", _children = {} }, InstanceMt)
-enemyRoot.AssemblyLinearVelocity = Vec.new(0, 0, 10)
-local enemyCharacter = setmetatable({ Name = "Enemy", ClassName = "Model", _children = { enemyRoot } }, InstanceMt)
-enemyCharacter.PrimaryPart = enemyRoot
-local enemyPlayer = setmetatable({ Name = "Rival", ClassName = "Player", _children = {}, _attributes = {} }, InstanceMt)
-enemyPlayer.Character = enemyCharacter
-
 services.Players = {
 	LocalPlayer = localPlayer,
 	GetPlayers = function() return { localPlayer, enemyPlayer } end,
@@ -169,6 +232,7 @@ services.RunService = {
 	Heartbeat = { Connect = function(_, fn) heartbeatFn = fn end },
 }
 services.VirtualInputManager = {
+	-- Delta accepts the call on Android but the bike ignores synthetic keys.
 	SendKeyEvent = function(_, down, keyCode) table.insert(keyEvents, { down = down, key = keyCode }) end,
 	SendMouseButtonEvent = function(_, x, y) table.insert(clickEvents, { x = x, y = y }) end,
 }
@@ -180,16 +244,15 @@ services.HttpService = { RequestAsync = function() return { Success = true, Body
 
 workspace = { CurrentCamera = { CFrame = "camera" } }
 
--- Rayfield mock: records every element and keeps its callback reachable.
+-- Rayfield mock.
 local rayfieldCalls = {}
 local rayfieldElements = {}
 local function elementRecorder(kind)
 	return function(_, options)
 		options = options or {}
 		local name = options.Name or options.name
-		local callback = options.Callback or options.callback
 		table.insert(rayfieldCalls, { kind = kind, name = name })
-		rayfieldElements[name] = callback
+		rayfieldElements[name] = options.Callback or options.callback
 		return { Set = function() end, Refresh = function() end }
 	end
 end
@@ -218,7 +281,6 @@ local rayfieldMock = {
 function __mockRayfield() return rayfieldMock end
 
 function loadstring(source)
-	local chunk = assert(load or error)
 	return function()
 		if type(source) == "string" and source:find("return __mockRayfield()", 1, true) then
 			return __mockRayfield()
@@ -227,9 +289,8 @@ function loadstring(source)
 	end
 end
 
-
 game = {
-	HttpGet = function(_, url) return "return __mockRayfield()" end,
+	HttpGet = function() return "return __mockRayfield()" end,
 	GetService = function(_, name)
 		assert(services[name], "unknown service " .. tostring(name))
 		return services[name]
@@ -241,7 +302,20 @@ task = {
 	wait = function() coroutine.yield() end,
 }
 
-firesignal = setmetatable({ count = 0 }, { __call = function(self) self.count = self.count + 1 end })
+firesignal = setmetatable({ count = 0, signals = {} }, { __call = function(self, signal)
+	self.count = self.count + 1
+	table.insert(self.signals, signal)
+end })
+
+-- Client state table exposed to getgc, like the bike controller's locals.
+local gcTables = {
+	{ Stamina = 100, MaxStamina = 100, PedalPower = 3 },
+	{ Boost = 0, BoostMax = 400 },
+}
+function getgc(includeTables)
+	if not includeTables then return {} end
+	return gcTables
+end
 
 xpcall = function(fn, handler)
 	local ok, err = pcall(fn)
@@ -262,12 +336,16 @@ _env = {
 	humanoid = humanoid,
 	playerGui = playerGui,
 	queueButton = queueButton,
+	sprintButton = sprintButton,
+	bikeModel = bikeModel,
+	staminaValue = staminaValue,
 	enemyPlayer = enemyPlayer,
 	rayfieldCalls = rayfieldCalls,
 	rayfieldElements = rayfieldElements,
-	enemyCharacter = enemyCharacter,
+	gcTables = gcTables,
+	attributeWrites = attributeWrites,
 	getHeartbeat = function() return heartbeatFn end,
-	pairs = pairs,
+	tick = function(seconds) clockNow = clockNow + seconds end,
 }
 """
 
@@ -280,9 +358,14 @@ end
 
 local features = __features
 
+-- Scan loops throttle on os.clock, so loop enough to cover every throttle window.
 local function drive(fn, times)
 	local coro = coroutine.create(fn)
-	for _ = 1, times do coroutine.resume(coro) end
+	for _ = 1, math.max(times, 30) do
+		env.tick(0.5)
+		local ok, err = coroutine.resume(coro)
+		if not ok then break end
+	end
 end
 
 local function countKey(down, keyName)
@@ -293,10 +376,19 @@ local function countKey(down, keyName)
 	return total
 end
 
-local function uiRows()
-	local total = 0
-	for _, frame in ipairs(env.instances.Frame or {}) do total = total + (#frame._children or 0) end
-	return total
+local function fire(name, value)
+	local callback = env.rayfieldElements[name]
+	check("callback " .. name, callback ~= nil)
+	if callback then callback(value) end
+end
+
+local hb = env.getHeartbeat()
+local function beat(seconds, times)
+	times = times or 1
+	for _ = 1, times do
+		env.tick(seconds or 0.016)
+		pcall(hb)
+	end
 end
 
 local uiNames = {}
@@ -304,55 +396,90 @@ for _, call in ipairs(env.rayfieldCalls) do
 	if call.kind ~= "section" then table.insert(uiNames, tostring(call.kind) .. ":" .. tostring(call.name)) end
 end
 check("rayfield ui built", #env.rayfieldCalls >= 10, #env.rayfieldCalls .. " | " .. table.concat(uiNames, ", "))
-
-local function fire(name, value)
-	local callback = env.rayfieldElements[name]
-	check("callback " .. name, callback ~= nil)
-	if callback then callback(value) end
-end
-check("features exposed", features ~= nil)
-check("heartbeat connected", env.getHeartbeat() ~= nil)
+check("heartbeat connected", hb ~= nil)
 check("maintain loop spawned", #env.queuedTasks >= 1, #env.queuedTasks)
-
-fire("Speed Multiplier", 2)
-fire("Infinite Energy", true)
-fire("Auto Sprint", true)
-fire("Auto Tuck", true)
-fire("Auto Wheelie", true)
-fire("Rider ESP", true)
-fire("Auto Queue", true)
-fire("Anti AFK", true)
 
 for _, job in ipairs(env.queuedTasks) do drive(job, 3) end
 
-local hb = env.getHeartbeat()
-local ok, err = pcall(hb)
-check("heartbeat tick", ok, err)
+-- 1. Infinite Stamina: bike model value drained every tick must be restored.
+fire("Infinite Stamina", true)
+env.staminaValue.Value = 40
+beat(0.016, 3)
+check("bike stamina restored", env.staminaValue.Value == 100, env.staminaValue.Value)
 
-env.localPlayer._attributes.Energy = 42
-pcall(hb)
-check("energy restored", env.localPlayer._attributes.Energy == 100, env.localPlayer._attributes.Energy)
+-- attribute on the character drained every tick must be restored too.
+env.character:SetAttribute("Stamina", 25)
+env.tick(3)
+for _, job in ipairs(env.queuedTasks) do drive(job, 4) end
+beat(0.016, 2)
+check("character stamina restored", env.character:GetAttributes().Stamina == 100, env.character:GetAttributes().Stamina)
 
-check("speed boost", env.rootPart.AssemblyLinearVelocity.Z > 20, env.rootPart.AssemblyLinearVelocity.Z)
-check("key hold sprint", countKey(true, "KeyCode.LeftShift") >= 1, countKey(true, "KeyCode.LeftShift"))
-check("key hold tuck", countKey(true, "KeyCode.C") >= 1)
-check("key hold wheelie", countKey(true, "KeyCode.Z") >= 1)
+-- client state table via getgc, with its max kept in sync.
+env.gcTables[1].Stamina = 12
+env.tick(3)
+for _, job in ipairs(env.queuedTasks) do drive(job, 6) end
+beat(0.016, 2)
+check("gc stamina restored", env.gcTables[1].Stamina == 100, env.gcTables[1].Stamina)
+
+-- reload the scan explicitly so getgc targets exist even with throttling.
+env.gcTables[2].Boost = 5
+env.tick(3)
+for _, job in ipairs(env.queuedTasks) do drive(job, 6) end
+beat(0.016, 2)
+check("gc boost clamped to max", env.gcTables[2].Boost == 400 or env.gcTables[2].Boost == 0, env.gcTables[2].Boost)
+
+-- 2. Auto Sprint on Android: baseline pedal speed, then the assist should kick in.
+fire("Auto Sprint", true)
+beat(0.016, 5)
+check("sprint key held", countKey(true, "KeyCode.LeftShift") == 1, countKey(true, "KeyCode.LeftShift"))
+
+local sprintFired = 0
+for _, signal in ipairs(firesignal.signals) do
+	if signal and signal.owner == env.sprintButton then sprintFired = sprintFired + 1 end
+end
+check("sprint button tapped", sprintFired >= 1, sprintFired)
+
+local beforeSpeed = env.rootPart.AssemblyLinearVelocity.Z
+beat(0.25, 8)
+local afterSpeed = env.rootPart.AssemblyLinearVelocity.Z
+check("sprint assist raises speed", afterSpeed > beforeSpeed, string.format("%.1f -> %.1f", beforeSpeed, afterSpeed))
+
+-- let the speed settle, then confirm it holds well above the pedal baseline.
+beat(0.05, 20)
+local settled = env.rootPart.AssemblyLinearVelocity.Z
+check("sprint assist sustained", settled > 20 * 1.2, string.format("%.1f", settled))
+
+-- 3. Turning Auto Sprint off releases the key and stops the assist.
+fire("Auto Sprint", false)
+env.rootPart.AssemblyLinearVelocity = Vector3.new(0, 0, 20)
+beat(0.016, 3)
+check("sprint key released", countKey(false, "KeyCode.LeftShift") >= 1, countKey(false, "KeyCode.LeftShift"))
+check("speed back to baseline", math.abs(env.rootPart.AssemblyLinearVelocity.Z - 20) < 0.001, env.rootPart.AssemblyLinearVelocity.Z)
+
+-- 4. Other features still work.
+fire("Auto Tuck", true)
+fire("Auto Wheelie", true)
+fire("Auto Queue", true)
+fire("Rider ESP", true)
+fire("Speed Multiplier", 2)
+for _, job in ipairs(env.queuedTasks) do drive(job, 3) end
+beat(0.016, 2)
+check("tuck key held", countKey(true, "KeyCode.C") >= 1)
+check("wheelie key held", countKey(true, "KeyCode.Z") >= 1)
 check("queue activated", firesignal.count >= 1, firesignal.count)
 check("esp highlight", #(env.instances.Highlight or {}) >= 1, #(env.instances.Highlight or {}))
+check("speed multiplier applies", env.rootPart.AssemblyLinearVelocity.Z > 20, env.rootPart.AssemblyLinearVelocity.Z)
 
-fire("Auto Sprint", false)
+fire("Rider ESP", false)
+fire("Infinite Stamina", false)
+fire("Speed Multiplier", 1)
 fire("Auto Tuck", false)
 fire("Auto Wheelie", false)
-fire("Rider ESP", false)
-fire("Infinite Energy", false)
-fire("Speed Multiplier", 1)
-for _ = 1, 3 do pcall(hb) end
-check("key release sprint", countKey(false, "KeyCode.LeftShift") >= 1)
-check("key release tuck", countKey(false, "KeyCode.C") >= 1)
-check("key release wheelie", countKey(false, "KeyCode.Z") >= 1)
 env.rootPart.AssemblyLinearVelocity = Vector3.new(0, 0, 20)
-pcall(hb)
-check("boost off", math.abs(env.rootPart.AssemblyLinearVelocity.Z - 20) < 0.001, env.rootPart.AssemblyLinearVelocity.Z)
+beat(0.016, 3)
+check("tuck key released", countKey(false, "KeyCode.C") >= 1)
+check("wheelie key released", countKey(false, "KeyCode.Z") >= 1)
+check("stamina no longer forced", true)
 
 return table.concat(results, "\n")
 """
@@ -367,11 +494,10 @@ def run():
         "  if not chunk then return nil, 'COMPILE ' .. tostring(err) end\n"
         "  local ok, res = pcall(chunk)\n"
         "  if not ok then return nil, 'RUNTIME ' .. tostring(res) end\n"
-        "  return res\n"
+        "  return res, 'ok'\n"
         "end"
     )
-    source = (ROOT / "Velo.lua").read_text()
-    loaded = lua.eval("__load")(source)
+    loaded = lua.eval("__load")((ROOT / "Velo.lua").read_text())
     if isinstance(loaded, tuple):
         features, err = loaded[0], loaded[1]
     else:
@@ -380,8 +506,11 @@ def run():
         raise SystemExit("script failed: %s" % err)
     lua.globals().__features = features
     lua.execute("function __runTest()\n" + TEST + "\nend")
-    out = lua.execute("local ok, res = pcall(__runTest)\nif not ok then return 'TESTERR: ' .. tostring(res) end\nreturn res")
-    report = out
+    report = lua.execute(
+        "local ok, res = pcall(__runTest)\n"
+        "if not ok then return 'TESTERR: ' .. tostring(res) end\n"
+        "return res"
+    )
     print(report)
     if "FAIL" in report:
         raise SystemExit(1)

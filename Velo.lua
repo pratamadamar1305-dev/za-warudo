@@ -1,7 +1,7 @@
 --[[
 	Velo Hub — bike racing utility
 	PlaceId: 140143617091915
-	Target: Delta (mobile + PC)
+	Target: Delta Android / mobile first
 ]]
 
 if _G.VeloHubLoaded then return end
@@ -21,6 +21,28 @@ local State = {
 	ButtonCooldown = {},
 	EspMarkers = {},
 	HeldKeys = {},
+	PedalSpeed = 0,
+	SprintAssist = false,
+	SprintWatchStart = 0,
+	LastEnergyScan = 0,
+	LastGcScan = 0,
+	LastSprintTap = 0,
+	SprintButton = nil,
+	Diagnostics = { energyTargets = 0, sprintAssist = false },
+}
+
+-- Persistent feature state, hooked by UI rows.
+local Features = {
+	SpeedMultiplier = 1,
+	InfiniteEnergy = false,
+	AutoSprint = false,
+	AutoTuck = false,
+	AutoWheelie = false,
+	AutoQueue = false,
+	AutoLockIn = false,
+	AutoVote = false,
+	RiderEsp = false,
+	AntiAfk = false,
 }
 
 -- Constants.
@@ -30,7 +52,16 @@ local CONFIG = {
 	MaxBoostSpeed = 420,
 	BoostSmooth = 0.35,
 	EspColor = Color3.fromRGB(120, 220, 255),
-	EnergyKeywords = { "energy", "stamina", "boost", "power", "fuel" },
+	EnergyScanInterval = 1.5,
+	GcScanInterval = 2.5,
+	SprintDetectWindow = 1.4,
+	SprintDetectRatio = 1.06,
+	SprintAssistMultiplier = 1.35,
+	SprintTapInterval = 0.2,
+	EnergyKeywords = { "energy", "stamina", "boost", "endurance", "nitro", "turbo", "fuel" },
+	GcEnergyKeywords = { "stamina", "energy", "nitro", "turbo", "endurance", "boost" },
+	EnergySkipTokens = { "max", "min", "maximum", "minimum", "rate", "regen", "recovery", "loss", "cost", "drain", "duration", "delay", "cap", "speed", "multiplier", "mult", "percent" },
+	SprintButtonKeywords = { "sprint", "boost", "nitro", "turbo", "dash" },
 	UiKeywords = {
 		Queue = { "queue", "play", "find", "match", "join", "ready" },
 		LockIn = { "lock", "confirm", "ready", "select", "continue" },
@@ -45,7 +76,10 @@ local KEY = {
 	Wheelie = Enum.KeyCode.Z,
 }
 
-local ACCENT = Color3.fromRGB(120, 220, 255)
+local energySkipSet = {}
+for _, token in ipairs(CONFIG.EnergySkipTokens) do
+	energySkipSet[token] = true
+end
 
 -- Custom request wrapper.
 local function request(options)
@@ -94,6 +128,12 @@ local function getCharacter()
 	return character, humanoid, rootPart
 end
 
+local function horizontalSpeed(rootPart)
+	if not rootPart then return 0 end
+	local velocity = rootPart.AssemblyLinearVelocity
+	return Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+end
+
 local function dispatchKey(down, keyCode)
 	local ok = pcall(function()
 		virtualInputManager:SendKeyEvent(down, keyCode, false, game)
@@ -134,92 +174,247 @@ local function containsKeyword(text, keywords)
 	return false
 end
 
--- Energy scan, reflective so it survives layout changes.
-local function collectEnergyTargets()
+-- Split a field/attribute name into lowercase tokens on case and separators so
+-- "MaxStamina" is a cap while "Stamina" is the value we actually want to pin.
+local function splitTokens(name)
+	local spaced = string.gsub(name, "(%l)(%u)", "%1 %2")
+	spaced = string.gsub(spaced, "[^%w]+", " ")
+	local tokens = {}
+	for token in string.gmatch(spaced, "%S+") do
+		table.insert(tokens, string.lower(token))
+	end
+	return tokens
+end
+
+local function isEnergyName(name)
+	if type(name) ~= "string" or name == "" then return false end
+	local tokens = splitTokens(name)
+	if #tokens == 0 then tokens = { string.lower(name) } end
+
+	local skipSet = energySkipSet
+	local hasKeyword = false
+	local keywordIndex = nil
+	for index, token in ipairs(tokens) do
+		if skipSet[token] then return false end
+		if not hasKeyword and containsKeyword(token, CONFIG.EnergyKeywords) then
+			hasKeyword = true
+			keywordIndex = index
+		end
+	end
+	if not hasKeyword then return false end
+	-- a keyword token must be the whole token, not a substring of a longer word
+	local token = tokens[keywordIndex]
+	for _, keyword in ipairs(CONFIG.EnergyKeywords) do
+		if token == keyword then return true end
+	end
+	return containsKeyword(token, CONFIG.EnergyKeywords)
+end
+
+-- Energy: instances (attributes, ValueBase) + a table scan for the client state.
+local function bikeModelFor(character, humanoid)
+	if not character then return nil end
+	local seat = humanoid and humanoid.SeatPart
+	if seat and seat.Parent and seat.Parent ~= character then
+		return seat.Parent
+	end
+	local ok, vehicleSeat = pcall(function()
+		return character:FindFirstChildWhichIsA("VehicleSeat", true)
+	end)
+	if ok and vehicleSeat and vehicleSeat.Parent then
+		return vehicleSeat.Parent
+	end
+	return nil
+end
+
+local function mergeTargets(previous, collected)
+	local previousMax = {}
+	for _, entry in ipairs(previous) do
+		previousMax[entry.Key] = entry.Max
+	end
+	local merged = {}
+	for _, entry in ipairs(collected) do
+		entry.Max = math.max(previousMax[entry.Key] or 0, entry.Max or 0)
+		merged[entry.Key] = entry
+	end
+	-- keep previously known targets that the scan did not see this pass
+	for _, entry in ipairs(previous) do
+		if not merged[entry.Key] then
+			local alive = true
+			if entry.Kind == "ValueBase" and not entry.Object.Parent then
+				alive = false
+			end
+			if alive then
+				merged[entry.Key] = entry
+			end
+		end
+	end
+	local list = {}
+	for _, entry in pairs(merged) do
+		table.insert(list, entry)
+	end
+	return list
+end
+
+local function scanInstances()
 	local targets = {}
 	local player = playersService.LocalPlayer
 	if not player then return targets end
 
-	local previousMax = {}
-	for _, entry in ipairs(State.EnergyTargets) do
-		previousMax[entry.Key] = entry.Max
-	end
-
-	local function push(key, entry)
-		entry.Key = key
-		entry.Max = math.max(previousMax[key] or 0, entry.Max or 0)
+	local function push(entry)
+		local parts = { tostring(entry.Object), tostring(entry.Attribute or ""), tostring(entry.Field or "") }
+		entry.Key = table.concat(parts, "|")
 		table.insert(targets, entry)
 	end
 
-	for name, value in pairs(player:GetAttributes()) do
-		if type(value) == "number" and containsKeyword(name, CONFIG.EnergyKeywords) then
-			push(tostring(player) .. name, {
-				Kind = "Attribute",
-				Object = player,
-				Attribute = name,
-				Max = value,
-			})
+	local function scanAttributes(object)
+		if not object then return end
+		local attributes = object:GetAttributes()
+		-- "<Name>Max"/"Max<Name>" siblings give the real cap when present
+		local lowerMap = {}
+		for key, value in pairs(attributes) do
+			if type(key) == "string" and type(value) == "number" then
+				lowerMap[string.lower(key)] = value
+			end
 		end
-	end
-
-	local character = player.Character
-	if character then
-		for name, value in pairs(character:GetAttributes()) do
-			if type(value) == "number" and containsKeyword(name, CONFIG.EnergyKeywords) then
-				push(tostring(character) .. name, {
+		for name, value in pairs(attributes) do
+			if type(value) == "number" and isEnergyName(name) then
+				local base = string.lower(name)
+				local cap = lowerMap["max" .. base] or lowerMap[base .. "max"] or lowerMap[base .. "cap"]
+				push({
 					Kind = "Attribute",
-					Object = character,
+					Object = object,
 					Attribute = name,
-					Max = value,
+					Max = math.max(value, (type(cap) == "number" and cap) or 0),
 				})
 			end
 		end
-		for _, descendant in ipairs(character:GetDescendants()) do
-			if descendant:IsA("ValueBase") and containsKeyword(descendant.Name, CONFIG.EnergyKeywords) then
+	end
+
+	local function scanValues(container)
+		if not container then return end
+		for _, descendant in ipairs(container:GetDescendants()) do
+			if descendant:IsA("ValueBase") and isEnergyName(descendant.Name) then
 				local current = tonumber(descendant.Value)
 				if current then
-					push(tostring(descendant) .. "value", {
-						Kind = "ValueBase",
-						Object = descendant,
-						Max = current,
-					})
+					push({ Kind = "ValueBase", Object = descendant, Max = current })
 				end
 			end
 		end
 	end
 
-	for _, descendant in ipairs(player:GetDescendants()) do
-		if descendant:IsA("ValueBase") and containsKeyword(descendant.Name, CONFIG.EnergyKeywords) then
-			local current = tonumber(descendant.Value)
-			if current then
-				push(tostring(descendant) .. "value", {
-					Kind = "ValueBase",
-					Object = descendant,
-					Max = current,
-				})
-			end
+	scanAttributes(player)
+	scanValues(player)
+
+	local character, humanoid = getCharacter()
+	scanAttributes(character)
+	scanValues(character)
+
+	local bike = bikeModelFor(character, humanoid)
+	if bike then
+		scanAttributes(bike)
+		scanValues(bike)
+		-- the bike may hold the rider stats on its parts
+		if bike == character then
+			scanAttributes(bike)
 		end
 	end
 
-	State.EnergyTargets = targets
 	return targets
+end
+
+local function scanGc()
+	if type(getgc) ~= "function" then return {} end
+	local targets = {}
+	pcall(function()
+		local pool = getgc(true)
+		if type(pool) ~= "table" then return end
+		for _, item in ipairs(pool) do
+			if type(item) == "table" then
+				local matches
+				for key, value in pairs(item) do
+					if type(key) == "string" and type(value) == "number" and isEnergyName(key) and containsKeyword(key, CONFIG.GcEnergyKeywords) then
+						matches = matches or {}
+						table.insert(matches, { key = key, value = value })
+					end
+				end
+				if matches then
+					local lower = {}
+					for key, value in pairs(item) do
+						if type(key) == "string" then lower[string.lower(key)] = value end
+					end
+					for _, match in ipairs(matches) do
+						local base = string.lower(match.key)
+						local cap
+						local patterns = {
+							"max" .. base,
+							base .. "max",
+							base .. "cap",
+							"max" .. base .. "value",
+							base .. "_max",
+						}
+						for _, pattern in ipairs(patterns) do
+							local candidate = lower[pattern]
+							if type(candidate) == "number" and candidate > 0 then
+								cap = candidate
+								break
+							end
+						end
+						table.insert(targets, {
+							Key = "gc|" .. tostring(item) .. "|" .. match.key,
+							Kind = "Field",
+							Object = item,
+							Field = match.key,
+							Max = cap or match.value,
+						})
+					end
+				end
+			end
+		end
+	end)
+	return targets
+end
+
+local function collectEnergyTargets(force)
+	local now = os.clock()
+	local collected = {}
+
+	for _, entry in ipairs(scanInstances()) do
+		table.insert(collected, entry)
+	end
+
+	if now - State.LastGcScan >= CONFIG.GcScanInterval or force then
+		State.LastGcScan = now
+		for _, entry in ipairs(scanGc()) do
+			table.insert(collected, entry)
+		end
+	end
+
+	State.EnergyTargets = mergeTargets(State.EnergyTargets, collected)
+	State.Diagnostics.energyTargets = #State.EnergyTargets
+	return State.EnergyTargets
 end
 
 local function enforceEnergy()
 	for _, entry in ipairs(State.EnergyTargets) do
 		pcall(function()
-			if not entry.Object or entry.Max <= 0 then return end
+			if not entry.Object or not entry.Max or entry.Max <= 0 then return end
 			if entry.Kind == "Attribute" then
 				entry.Object:SetAttribute(entry.Attribute, entry.Max)
-			elseif entry.Object.Parent then
-				entry.Object.Value = entry.Max
+			elseif entry.Kind == "ValueBase" then
+				if entry.Object.Parent then
+					entry.Object.Value = entry.Max
+				end
+			elseif entry.Kind == "Field" then
+				if entry.Object[entry.Field] ~= entry.Max then
+					entry.Object[entry.Field] = entry.Max
+				end
 			end
 		end)
 	end
 end
 
--- Movement boost: shape-based, only while already rolling.
-local function applyBoost(multiplier)
+-- Movement shaping: only while already rolling.
+local function applyTargetSpeed(wanted)
 	local _, _, rootPart = getCharacter()
 	if not rootPart then return end
 	local velocity = rootPart.AssemblyLinearVelocity
@@ -227,11 +422,11 @@ local function applyBoost(multiplier)
 	local speed = horizontal.Magnitude
 	if speed < CONFIG.SprintSpeedMin then return end
 
-	local direction = horizontal / speed
-	local wanted = math.min(speed * multiplier, CONFIG.MaxBoostSpeed)
-	local delta = (wanted - speed) * CONFIG.BoostSmooth
-	if delta <= 0 then return end
+	wanted = math.min(wanted, CONFIG.MaxBoostSpeed)
+	if speed >= wanted then return end
 
+	local direction = horizontal / speed
+	local delta = (wanted - speed) * CONFIG.BoostSmooth
 	rootPart.AssemblyLinearVelocity = Vector3.new(
 		velocity.X + direction.X * delta,
 		velocity.Y,
@@ -239,7 +434,15 @@ local function applyBoost(multiplier)
 	)
 end
 
--- GUI button activation for queue / lock in / vote.
+local function applyBoost(multiplier)
+	local _, _, rootPart = getCharacter()
+	if not rootPart then return end
+	local speed = horizontalSpeed(rootPart)
+	if speed < CONFIG.SprintSpeedMin then return end
+	applyTargetSpeed(speed * multiplier)
+end
+
+-- GUI activation for queue / lock in / vote / sprint.
 local function activateButton(button)
 	if firesignal then
 		local ok = pcall(firesignal, button.Activated)
@@ -274,6 +477,76 @@ local function scanClickable(keywords, callback)
 				end
 			end
 		end
+	end
+end
+
+local function findSprintButton()
+	local player = playersService.LocalPlayer
+	local playerGui = player and player:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then return nil end
+
+	local cached = State.SprintButton
+	if cached and cached.Parent then
+		local ok, inside = pcall(function() return cached:IsDescendantOf(playerGui) end)
+		if ok and inside then return cached end
+	end
+	State.SprintButton = nil
+
+	for _, descendant in ipairs(playerGui:GetDescendants()) do
+		if (descendant:IsA("TextButton") or descendant:IsA("ImageButton")) and descendant.Visible then
+			local label = tostring(descendant.Name) .. " " .. tostring(descendant.Text or "")
+			if containsKeyword(label, CONFIG.SprintButtonKeywords) then
+				State.SprintButton = descendant
+				return descendant
+			end
+		end
+	end
+	return nil
+end
+
+-- Sprint: key hold, mobile touch button tap, and a speed assist if none land.
+local function tapSprintButton()
+	local now = os.clock()
+	if now - State.LastSprintTap < CONFIG.SprintTapInterval then return end
+	State.LastSprintTap = now
+	local button = findSprintButton()
+	if not button then return end
+	pcall(activateButton, button)
+end
+
+local function updateSprint(rolling, speed)
+	if not Features.AutoSprint then
+		releaseKey(KEY.Sprint)
+		State.SprintAssist = false
+		State.SprintWatchStart = 0
+		return
+	end
+
+	if not rolling then
+		releaseKey(KEY.Sprint)
+		State.SprintWatchStart = 0
+		return
+	end
+
+	pressKey(KEY.Sprint)
+	tapSprintButton()
+
+	local now = os.clock()
+	if State.SprintWatchStart == 0 then
+		State.SprintWatchStart = now
+	end
+
+	if not State.SprintAssist and now - State.SprintWatchStart >= CONFIG.SprintDetectWindow then
+		local baseline = State.PedalSpeed
+		if baseline > CONFIG.SprintSpeedMin and speed <= baseline * CONFIG.SprintDetectRatio then
+			State.SprintAssist = true
+			State.Diagnostics.sprintAssist = true
+			log("sprint input not detected — speed assist enabled")
+		end
+	end
+
+	if State.SprintAssist and State.PedalSpeed > CONFIG.SprintSpeedMin then
+		applyTargetSpeed(State.PedalSpeed * CONFIG.SprintAssistMultiplier)
 	end
 end
 
@@ -345,8 +618,8 @@ local Window = Rayfield:CreateWindow({
 	Name = "Velo Hub",
 	name = "Velo Hub",
 	LoadingTitle = "Velo Hub",
-	LoadingSubtitle = "bike racing utility",
-	subtitle = "bike racing utility",
+	LoadingSubtitle = "mobile / Delta build",
+	subtitle = "mobile / Delta build",
 	ConfigurationSaving = {
 		Enabled = true,
 		FolderName = "VeloHub",
@@ -362,7 +635,6 @@ local Window = Rayfield:CreateWindow({
 	keySystem = false,
 })
 
--- Create a tab whether the loader expects a string or a table.
 local function createTab(title, icon)
 	local ok, tab = pcall(function()
 		return Window:CreateTab(title, icon)
@@ -399,20 +671,6 @@ local function notify(title, content, duration)
 	pcall(function() Rayfield:Notify(payload) end)
 end
 
--- Persistent feature state, hooked by UI rows.
-local Features = {
-	SpeedMultiplier = 1,
-	InfiniteEnergy = false,
-	AutoSprint = false,
-	AutoTuck = false,
-	AutoWheelie = false,
-	AutoQueue = false,
-	AutoLockIn = false,
-	AutoVote = false,
-	RiderEsp = false,
-	AntiAfk = false,
-}
-
 local ridingTab = createTab("Riding", 4556421911)
 local raceTab = createTab("Race", 4483362458)
 local visualTab = createTab("Visuals", 4483362458)
@@ -443,20 +701,32 @@ createElement(ridingTab, "CreateSlider", {
 })
 
 createElement(ridingTab, "CreateToggle", {
-	Name = "Infinite Energy",
+	Name = "Infinite Stamina",
 	CurrentValue = false,
 	Flag = "InfiniteEnergy",
 	Callback = function(enabled)
 		Features.InfiniteEnergy = enabled
-		if enabled then collectEnergyTargets() end
+		if enabled then
+			State.LastGcScan = 0
+			collectEnergyTargets(true)
+			notify("Infinite Stamina", ("tracking %d values"):format(#State.EnergyTargets), 4)
+		else
+			State.EnergyTargets = {}
+		end
 	end,
 }, {
-	name = "Infinite Energy",
+	name = "Infinite Stamina",
 	currentValue = false,
 	flag = "InfiniteEnergy",
 	callback = function(enabled)
 		Features.InfiniteEnergy = enabled
-		if enabled then collectEnergyTargets() end
+		if enabled then
+			State.LastGcScan = 0
+			collectEnergyTargets(true)
+			notify("Infinite Stamina", ("tracking %d values"):format(#State.EnergyTargets), 4)
+		else
+			State.EnergyTargets = {}
+		end
 	end,
 })
 
@@ -466,7 +736,11 @@ createElement(ridingTab, "CreateToggle", {
 	Flag = "AutoSprint",
 	Callback = function(enabled)
 		Features.AutoSprint = enabled
-		if not enabled then releaseKey(KEY.Sprint) end
+		if not enabled then
+			releaseKey(KEY.Sprint)
+			State.SprintAssist = false
+			State.SprintWatchStart = 0
+		end
 	end,
 }, {
 	name = "Auto Sprint",
@@ -474,7 +748,11 @@ createElement(ridingTab, "CreateToggle", {
 	flag = "AutoSprint",
 	callback = function(enabled)
 		Features.AutoSprint = enabled
-		if not enabled then releaseKey(KEY.Sprint) end
+		if not enabled then
+			releaseKey(KEY.Sprint)
+			State.SprintAssist = false
+			State.SprintWatchStart = 0
+		end
 	end,
 })
 
@@ -603,6 +881,41 @@ createElement(miscTab, "CreateToggle", {
 })
 
 createElement(miscTab, "CreateButton", {
+	Name = "Diagnostics",
+	Callback = function()
+		collectEnergyTargets(true)
+		local kinds = {}
+		for _, entry in ipairs(State.EnergyTargets) do
+			kinds[entry.Kind] = (kinds[entry.Kind] or 0) + 1
+		end
+		local button = findSprintButton()
+		log(("targets=%d (attr=%d value=%d field=%d) getgc=%s sprintButton=%s assist=%s pedal=%.1f"):format(
+			#State.EnergyTargets,
+			kinds.Attribute or 0,
+			kinds.ValueBase or 0,
+			kinds.Field or 0,
+			tostring(type(getgc) == "function"),
+			button and button.Name or "none",
+			tostring(State.SprintAssist),
+			State.PedalSpeed
+		))
+		for index, entry in ipairs(State.EnergyTargets) do
+			if index > 12 then break end
+			local label = entry.Attribute or entry.Field or (entry.Object and entry.Object.Name) or "?"
+			log(("  %s %s max=%s"):format(entry.Kind, tostring(label), tostring(entry.Max)))
+		end
+		notify("Diagnostics", ("%d values tracked, sprint button: %s"):format(#State.EnergyTargets, button and button.Name or "none"), 6)
+	end,
+}, {
+	name = "Diagnostics",
+	callback = function()
+		collectEnergyTargets(true)
+		local button = findSprintButton()
+		notify("Diagnostics", ("%d values tracked, sprint button: %s"):format(#State.EnergyTargets, button and button.Name or "none"), 6)
+	end,
+})
+
+createElement(miscTab, "CreateButton", {
 	Name = "Destroy Hub",
 	Callback = function()
 		State.Connected = false
@@ -622,25 +935,35 @@ createElement(miscTab, "CreateButton", {
 	end,
 })
 
-notify("Velo Hub", "Loaded — riding utilities ready", 4)
+notify("Velo Hub", "Loaded — mobile build", 4)
 
 -- Loops.
 local function isRolling()
 	local _, humanoid, rootPart = getCharacter()
 	if not humanoid or not rootPart or humanoid.Health <= 0 then return false end
-	local velocity = rootPart.AssemblyLinearVelocity
-	return Vector3.new(velocity.X, 0, velocity.Z).Magnitude > CONFIG.SprintSpeedMin
+	return horizontalSpeed(rootPart) > CONFIG.SprintSpeedMin
 end
 
 local function heartbeat()
+	local _, _, rootPart = getCharacter()
+	local speed = horizontalSpeed(rootPart)
+	local rolling = isRolling()
+
 	if Features.SpeedMultiplier > 1 then
 		applyBoost(Features.SpeedMultiplier)
 	end
+
 	if Features.InfiniteEnergy then
 		enforceEnergy()
 	end
 
-	local rolling = isRolling()
+	if rolling and not Features.AutoSprint then
+		if speed > State.PedalSpeed then State.PedalSpeed = speed end
+		State.PedalSpeed = State.PedalSpeed * 0.998
+	end
+
+	updateSprint(rolling, speed)
+
 	local function sync(keyCode, enabled)
 		if enabled and rolling then
 			pressKey(keyCode)
@@ -649,7 +972,6 @@ local function heartbeat()
 		end
 	end
 
-	sync(KEY.Sprint, Features.AutoSprint)
 	sync(KEY.Tuck, Features.AutoTuck)
 	sync(KEY.Wheelie, Features.AutoWheelie)
 end
@@ -657,7 +979,9 @@ end
 local function maintainLoop()
 	while State.Connected do
 		local ok, err = pcall(function()
-			if Features.InfiniteEnergy then
+			local now = os.clock()
+			if Features.InfiniteEnergy and now - State.LastEnergyScan >= CONFIG.EnergyScanInterval then
+				State.LastEnergyScan = now
 				collectEnergyTargets()
 			end
 			if Features.RiderEsp then
@@ -698,9 +1022,13 @@ task.spawn(function()
 	local player = playersService.LocalPlayer or playersService:GetPropertyChangedSignal("LocalPlayer"):Wait()
 	waitForChild(player, "PlayerGui", 10)
 	player.CharacterAdded:Connect(function()
+		State.PedalSpeed = 0
+		State.SprintAssist = false
+		State.SprintWatchStart = 0
+		State.SprintButton = nil
 		State.EnergyTargets = {}
 		task.wait(1.5)
-		if Features.InfiniteEnergy then collectEnergyTargets() end
+		if Features.InfiniteEnergy then collectEnergyTargets(true) end
 	end)
 end)
 
