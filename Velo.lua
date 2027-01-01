@@ -30,6 +30,10 @@ local State = {
 	BodyCacheAt = 0,
 	LastReportSpeed = 0,
 	LastReportAt = 0,
+	LastFrameAt = 0,
+	FrameGapMax = 0,
+	FrameCostAvg = 0,
+	FrameSpikes = 0,
 	SprintTarget = 0,
 	SprintAssist = false,
 	SprintTapped = false,
@@ -69,6 +73,8 @@ local CONFIG = {
 	BodyScanRadius = 40,
 	ReportInterval = 1.5,
 	ButtonScanInterval = 0.6,
+	FrameBudget = 0.0025,
+	GapWarn = 0.15,
 	EspColor = Color3.fromRGB(120, 220, 255),
 	EnergyScanInterval = 1.5,
 	GcScanInterval = 2.5,
@@ -1151,6 +1157,11 @@ createElement(miscTab, "CreateButton", {
 			local label = entry.Attribute or entry.Field or (entry.Object and entry.Object.Name) or "?"
 			log(("  %s %s max=%s"):format(entry.Kind, tostring(label), tostring(entry.Max)))
 		end
+		log(("cost=%.2fms gap=%.0fms spikes=%d"):format(
+			State.FrameCostAvg * 1000,
+			State.FrameGapMax * 1000,
+			State.FrameSpikes
+		))
 		notify("Diagnostics", ("%d values tracked, sprint button: %s"):format(#State.EnergyTargets, button and button.Name or "none"), 6)
 	end,
 }, {
@@ -1192,6 +1203,14 @@ local function isRolling(part)
 end
 
 local function heartbeat()
+	-- Frame-gap watch: a gap bigger than GapWarn means the game stalled, not us.
+	local now = os.clock()
+	local gap = State.LastFrameAt > 0 and (now - State.LastFrameAt) or 0
+	State.LastFrameAt = now
+	if gap > State.FrameGapMax then State.FrameGapMax = gap end
+	if gap > CONFIG.GapWarn then State.FrameSpikes = State.FrameSpikes + 1 end
+
+	local startedAt = os.clock()
 	local body = getBodyPart()
 	local speed = currentSpeed(body)
 	local rolling = isRolling(body)
@@ -1217,6 +1236,12 @@ local function heartbeat()
 		applyBoost(Features.SpeedMultiplier)
 	end
 
+	if os.clock() - startedAt > CONFIG.FrameBudget then
+		-- over budget: do the cheap part only, skip the rest of this frame
+		State.FrameCostAvg = State.FrameCostAvg * 0.9 + (os.clock() - startedAt) * 0.1
+		return
+	end
+
 	if Features.InfiniteEnergy then
 		enforceEnergy()
 	end
@@ -1233,6 +1258,8 @@ local function heartbeat()
 
 	sync(KEY.Tuck, Features.AutoTuck)
 	sync(KEY.Wheelie, Features.AutoWheelie)
+
+	State.FrameCostAvg = State.FrameCostAvg * 0.9 + (os.clock() - startedAt) * 0.1
 end
 
 local function maintainLoop()
@@ -1247,15 +1274,19 @@ local function maintainLoop()
 				local last = tonumber(State.LastReportSpeed) or 0
 				State.LastReportSpeed = speed
 				local drop = last > 0 and speed < last * 0.9
-				log(("speed=%.1f last=%.1f part=%s written=%s base=%.1f target=%.1f%s"):format(
+				log(("speed=%.1f last=%.1f part=%s written=%s base=%.1f target=%.1f cost=%.2fms gap=%.0fms spikes=%d%s"):format(
 					speed,
 					last,
 					part and part.Name or "none",
 					tostring(now - State.LastAssistAt < CONFIG.BaseSpeedHold),
 					State.BaseSpeed,
 					State.SprintTarget,
+					State.FrameCostAvg * 1000,
+					State.FrameGapMax * 1000,
+					State.FrameSpikes,
 					drop and "  <-- DROP" or ""
 				))
+				State.FrameGapMax = 0
 			end
 			if Features.InfiniteEnergy and now - State.LastEnergyScan >= CONFIG.EnergyScanInterval then
 				State.LastEnergyScan = now
