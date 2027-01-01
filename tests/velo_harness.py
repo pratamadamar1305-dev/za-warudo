@@ -121,6 +121,15 @@ methods.Destroy = function(self)
 	end
 	rawset(self, "_destroyed", true)
 end
+methods.GetFullName = function(self)
+	local names = {}
+	local node = self
+	while node do
+		table.insert(names, 1, tostring(node.Name))
+		node = rawget(node, "Parent")
+	end
+	return table.concat(names, ".")
+end
 methods.IsDescendantOf = function(self, ancestor)
 	local node = rawget(self, "Parent")
 	while node do
@@ -159,17 +168,18 @@ InstanceMt.__newindex = function(t, k, v)
 end
 
 -- Rider + bike layout.
-local rootPart = setmetatable({ Name = "HumanoidRootPart", ClassName = "Part", _children = {} }, InstanceMt)
+local rootPart = setmetatable({ Name = "HumanoidRootPart", ClassName = "Part", _children = {}, Position = Vec.new(0, 0, 0) }, InstanceMt)
 rootPart.AssemblyLinearVelocity = Vec.new(0, 0, 20)
 local humanoid = setmetatable({ Name = "Humanoid", ClassName = "Humanoid", _children = {}, Health = 100 }, InstanceMt)
 local character = setmetatable({ Name = "Rider", ClassName = "Model", _children = {} }, InstanceMt)
 character.PrimaryPart = rootPart
+character.GetPivot = function() return { Position = rootPart.Position } end
 attach(rootPart, character)
 attach(humanoid, character)
 
 -- Bike model sits outside the player hierarchy; stamina lives here.
 local bikeModel = setmetatable({ Name = "RoadBike", ClassName = "Model", _children = {} }, InstanceMt)
-local bikeSeat = setmetatable({ Name = "BikeSeat", ClassName = "VehicleSeat", _children = {} }, InstanceMt)
+local bikeSeat = setmetatable({ Name = "BikeSeat", ClassName = "VehicleSeat", _children = {}, Position = Vec.new(12, 0, 0) }, InstanceMt)
 attach(bikeSeat, bikeModel)
 humanoid.SeatPart = bikeSeat
 local staminaValue = setmetatable({
@@ -243,7 +253,19 @@ services.VirtualUser = {
 }
 services.HttpService = { RequestAsync = function() return { Success = true, Body = "{}" } end }
 
-workspace = { CurrentCamera = { CFrame = "camera" } }
+workspace = {
+	CurrentCamera = { CFrame = "camera" },
+	GetPartBoundsInRadius = function(_, origin, radius)
+		local out = {}
+		for _, part in ipairs(__worldParts) do
+			if part.Parent then table.insert(out, part) end
+		end
+		return out
+	end,
+}
+__worldParts = { bikeSeat }
+function __registerWorldPart(part) table.insert(__worldParts, part) end
+OverlapParams = { new = function() return {} end }
 
 -- Rayfield mock.
 local rayfieldCalls = {}

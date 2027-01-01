@@ -25,6 +25,10 @@ local State = {
 	PedalPeak = 0,
 	LastAssistAt = 0,
 	VelocityPart = nil,
+	BodyCache = nil,
+	BodyCacheAt = 0,
+	LastReportSpeed = 0,
+	LastReportAt = 0,
 	SprintTarget = 0,
 	SprintAssist = false,
 	SprintTapped = false,
@@ -59,6 +63,9 @@ local CONFIG = {
 	BoostMinSpeed = 3,
 	BaseSpeedAlpha = 0.06,
 	BaseSpeedHold = 0.5,
+	BodyScanInterval = 0.35,
+	BodyScanRadius = 40,
+	ReportInterval = 1.5,
 	EspColor = Color3.fromRGB(120, 220, 255),
 	EnergyScanInterval = 1.5,
 	GcScanInterval = 2.5,
@@ -154,55 +161,121 @@ local function velocityOf(basePart)
 	return 0, 0, 0, nil
 end
 
--- The bike, not the character, is the body that actually moves.
-local function getBodyPart()
+local function getPlayer()
+	return playersService.LocalPlayer
+end
+
+local function isPartUsable(part)
+	if not part or not part.Parent then return false end
+	local ok, isBasePart = pcall(function() return part:IsA("BasePart") end)
+	return ok and isBasePart
+end
+
+local function partSpeed(part)
+	local _, _, _, velocity = velocityOf(part)
+	if not velocity then return 0 end
+	return velocity.Magnitude
+end
+
+-- The bike, not the character, is the body that actually moves. It may live
+-- outside the character, so fall back to a spatial scan around the rider.
+local function resolveBodyPart()
 	local character, humanoid = getCharacter()
 	if not character then return nil end
 
 	local seat = humanoid and humanoid.SeatPart
-	if seat and seat:IsA("BasePart") then return seat end
-
-	local current = State.VelocityPart
-	if current and current.Parent then
-		local ok, inside = pcall(function() return current:IsDescendantOf(character) end)
-		local _, _, _, velocity = velocityOf(current)
-		if ok and inside and velocity and velocity.Magnitude > 0 then return current end
+	if isPartUsable(seat) then
+		State.BodyCache = seat
+		State.BodyCacheAt = os.clock()
+		return seat
 	end
 
-	local ok, vehicleSeat = pcall(function()
+	local cached = State.BodyCache
+	if isPartUsable(cached) and partSpeed(cached) > 0 then
+		return cached
+	end
+
+	local okSeat, vehicleSeat = pcall(function()
 		return character:FindFirstChildWhichIsA("VehicleSeat", true)
 	end)
-	if ok and vehicleSeat and vehicleSeat:IsA("BasePart") then
-		State.VelocityPart = vehicleSeat
+	if okSeat and isPartUsable(vehicleSeat) then
+		State.BodyCache = vehicleSeat
+		State.BodyCacheAt = os.clock()
 		return vehicleSeat
 	end
 
-	local parts = {}
-	local okParts, descendants = pcall(function()
-		return character:GetDescendants()
-	end)
-	if okParts then
-		for _, descendant in ipairs(descendants) do
-			if descendant:IsA("BasePart") then
-				table.insert(parts, descendant)
+	local current = State.VelocityPart
+	if isPartUsable(current) and partSpeed(current) > 0 then
+		return current
+	end
+
+	-- Spatial scan: nearest moving part around the rider, not just inside it.
+	local anchor = character.PrimaryPart or character:FindFirstChild("HumanoidRootPart")
+	local origin = anchor and anchor.Position or nil
+	local best, bestDistance = nil, CONFIG.BodyScanRadius
+	if origin then
+		local okPivot, pivot = pcall(function() return character:GetPivot() end)
+		if okPivot and pivot then origin = pivot.Position end
+		local okParts, parts = pcall(function()
+			return workspace:GetPartBoundsInRadius(origin, CONFIG.BodyScanRadius, OverlapParams.new())
+		end)
+		if okParts and type(parts) == "table" then
+			for _, part in ipairs(parts) do
+				if isPartUsable(part) then
+					local okDist, distance = pcall(function() return (part.Position - origin).Magnitude end)
+					if okDist and distance < bestDistance and partSpeed(part) > 0 then
+						best, bestDistance = part, distance
+					end
+				end
 			end
 		end
 	end
-	if #parts == 0 then
-		local root = character.PrimaryPart or character:FindFirstChild("HumanoidRootPart")
-		return root
+	if best then
+		State.VelocityPart = best
+		State.BodyCache = best
+		State.BodyCacheAt = os.clock()
+		return best
 	end
 
-	local best, bestSpeed = parts[1], -1
-	for _, part in ipairs(parts) do
-		local _, _, _, velocity = velocityOf(part)
-		local magnitude = velocity and velocity.Magnitude or 0
-		if magnitude > bestSpeed then
-			best, bestSpeed = part, magnitude
+	-- Last resort: the fastest part that belongs to the character.
+	local okParts, descendants = pcall(function()
+		return character:GetDescendants()
+	end)
+	local fastest, fastestSpeed = nil, 0
+	if okParts then
+		for _, descendant in ipairs(descendants) do
+			if isPartUsable(descendant) then
+				local speed = partSpeed(descendant)
+				if speed > fastestSpeed then
+					fastest, fastestSpeed = descendant, speed
+				end
+			end
 		end
 	end
-	State.VelocityPart = best
-	return best
+	if fastest then
+		State.BodyCache = fastest
+		State.BodyCacheAt = os.clock()
+		return fastest
+	end
+
+	return anchor
+end
+
+local function getBodyPart()
+	local now = os.clock()
+	local cached = State.BodyCache
+	if cached and isPartUsable(cached) and now - State.BodyCacheAt < CONFIG.BodyScanInterval then
+		local character, humanoid = getCharacter()
+		local seat = humanoid and humanoid.SeatPart
+		if seat and seat == cached then return cached end
+		if seat and isPartUsable(seat) then
+			State.BodyCache = seat
+			State.BodyCacheAt = now
+			return seat
+		end
+		return cached
+	end
+	return resolveBodyPart()
 end
 
 local function currentSpeed()
@@ -526,6 +599,8 @@ local function applyTargetSpeed(wanted, smooth, maxStep, part)
 	end
 	if ok then
 		State.LastAssistAt = os.clock()
+		State.LastReportAt = os.clock()
+		State.LastReportSpeed = wanted
 	end
 	return ok
 end
@@ -540,8 +615,16 @@ local function applyBoost(multiplier)
 
 	local baseline = State.BaseSpeed
 	if baseline <= 0 then
+		-- first frame after toggling on: this speed is still the un-boosted one
 		baseline = speed
 		State.BaseSpeed = speed
+	else
+		-- keep learning the true pedal speed while boosting (slow, upward only)
+		if speed < baseline then
+			baseline = baseline + (speed - baseline) * CONFIG.BaseSpeedAlpha * 0.5
+			if baseline < CONFIG.BoostMinSpeed then baseline = CONFIG.BoostMinSpeed end
+			State.BaseSpeed = baseline
+		end
 	end
 
 	local wanted = math.min(baseline * multiplier, CONFIG.MaxBoostSpeed)
@@ -1025,6 +1108,12 @@ createElement(miscTab, "CreateButton", {
 			kinds[entry.Kind] = (kinds[entry.Kind] or 0) + 1
 		end
 		local button = findSprintButton()
+		local body = getBodyPart()
+		log(("body=%s path=%s speed=%.1f"):format(
+			body and body.Name or "none",
+			body and tostring(body:GetFullName()) or "none",
+			currentSpeed()
+		))
 		log(("targets=%d (attr=%d value=%d field=%d) getgc=%s sprintButton=%s assist=%s tapped=%s peak=%.1f target=%.1f"):format(
 			#State.EnergyTargets,
 			kinds.Attribute or 0,
@@ -1089,8 +1178,10 @@ local function heartbeat()
 
 	-- Rolling baseline: smoothed and nudged up fast, eased down slowly, so a
 	-- single slow frame does not drag the Speed Multiplier target with it.
-	local assistIdle = os.clock() - State.LastAssistAt > CONFIG.BaseSpeedHold
-	if rolling and not boosting and not Features.AutoSprint and assistIdle then
+	-- Baseline: only learn from frames the script is not driving. A write we
+	-- just made counts as script-driven for BaseSpeedHold seconds after it.
+	local driven = (os.clock() - State.LastAssistAt <= CONFIG.BaseSpeedHold) or boosting
+	if rolling and not Features.AutoSprint and not driven then
 		local baseline = State.BaseSpeed
 		if baseline <= 0 then
 			baseline = speed
@@ -1128,6 +1219,24 @@ local function maintainLoop()
 	while State.Connected do
 		local ok, err = pcall(function()
 			local now = os.clock()
+			local reportOn = Features.SpeedMultiplier > 1 or Features.AutoSprint
+			if reportOn and now - State.LastReportAt >= CONFIG.ReportInterval then
+				State.LastReportAt = now
+				local part = getBodyPart()
+				local speed = currentSpeed()
+				local last = tonumber(State.LastReportSpeed) or 0
+				State.LastReportSpeed = speed
+				local drop = last > 0 and speed < last * 0.9
+				log(("speed=%.1f last=%.1f part=%s written=%s base=%.1f target=%.1f%s"):format(
+					speed,
+					last,
+					part and part.Name or "none",
+					tostring(now - State.LastAssistAt < CONFIG.BaseSpeedHold),
+					State.BaseSpeed,
+					State.SprintTarget,
+					drop and "  <-- DROP" or ""
+				))
+			end
 			if Features.InfiniteEnergy and now - State.LastEnergyScan >= CONFIG.EnergyScanInterval then
 				State.LastEnergyScan = now
 				collectEnergyTargets()
