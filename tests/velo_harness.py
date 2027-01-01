@@ -429,15 +429,21 @@ beat(0.016, 2)
 check("gc boost clamped to max", env.gcTables[2].Boost == 400 or env.gcTables[2].Boost == 0, env.gcTables[2].Boost)
 
 -- 2. Auto Sprint on Android: baseline pedal speed, then the assist should kick in.
+-- Let the baseline be measured first (neither sprint nor boost active).
+beat(0.016, 10)
+
+local function sprintTaps()
+	local total = 0
+	for _, signal in ipairs(firesignal.signals) do
+		if signal and signal.owner == env.sprintButton then total = total + 1 end
+	end
+	return total
+end
+
 fire("Auto Sprint", true)
 beat(0.016, 5)
 check("sprint key held", countKey(true, "KeyCode.LeftShift") == 1, countKey(true, "KeyCode.LeftShift"))
-
-local sprintFired = 0
-for _, signal in ipairs(firesignal.signals) do
-	if signal and signal.owner == env.sprintButton then sprintFired = sprintFired + 1 end
-end
-check("sprint button tapped", sprintFired >= 1, sprintFired)
+check("sprint button tapped", sprintTaps() == 1, sprintTaps())
 
 local beforeSpeed = env.rootPart.AssemblyLinearVelocity.Z
 beat(0.25, 8)
@@ -448,6 +454,32 @@ check("sprint assist raises speed", afterSpeed > beforeSpeed, string.format("%.1
 beat(0.05, 20)
 local settled = env.rootPart.AssemblyLinearVelocity.Z
 check("sprint assist sustained", settled > 20 * 1.2, string.format("%.1f", settled))
+
+-- The button is a toggle: it must not be tapped again while sprinting.
+check("sprint button not re-tapped", sprintTaps() == 1, sprintTaps())
+
+-- Worst case: the game drops the speed hard once (stamina empty, bump, wall).
+-- The assist target is a floor that only rises, so speed must climb back and
+-- never step down again on its own.
+env.rootPart.AssemblyLinearVelocity = Vector3.new(0, 0, 9)
+local lowestAfterRecovery = math.huge
+local recovered = false
+local previous = 9
+local steppedDown = false
+for _ = 1, 120 do
+	beat(0.016, 1)
+	local now = env.rootPart.AssemblyLinearVelocity.Z
+	if now > 20 * 1.2 then recovered = true end
+	if recovered then
+		if now < lowestAfterRecovery then lowestAfterRecovery = now end
+		if now < previous - 0.001 then steppedDown = true end
+	end
+	previous = now
+end
+check("recovers after a speed dip", recovered and env.rootPart.AssemblyLinearVelocity.Z > 20 * 1.2,
+	string.format("min=%.1f end=%.1f", lowestAfterRecovery, env.rootPart.AssemblyLinearVelocity.Z))
+check("no step back down after recovery", not steppedDown,
+	string.format("lowest after recovery=%.1f", lowestAfterRecovery))
 
 -- 3. Turning Auto Sprint off releases the key and stops the assist.
 fire("Auto Sprint", false)

@@ -21,12 +21,13 @@ local State = {
 	ButtonCooldown = {},
 	EspMarkers = {},
 	HeldKeys = {},
-	PedalSpeed = 0,
+	PedalPeak = 0,
+	SprintTarget = 0,
 	SprintAssist = false,
+	SprintTapped = false,
 	SprintWatchStart = 0,
 	LastEnergyScan = 0,
 	LastGcScan = 0,
-	LastSprintTap = 0,
 	SprintButton = nil,
 	Diagnostics = { energyTargets = 0, sprintAssist = false },
 }
@@ -56,8 +57,9 @@ local CONFIG = {
 	GcScanInterval = 2.5,
 	SprintDetectWindow = 1.4,
 	SprintDetectRatio = 1.06,
-	SprintAssistMultiplier = 1.35,
-	SprintTapInterval = 0.2,
+	SprintAssistMultiplier = 1.3,
+	SprintAssistSmooth = 0.25,
+	SprintAssistMaxStep = 2.5,
 	EnergyKeywords = { "energy", "stamina", "boost", "endurance", "nitro", "turbo", "fuel" },
 	GcEnergyKeywords = { "stamina", "energy", "nitro", "turbo", "endurance", "boost" },
 	EnergySkipTokens = { "max", "min", "maximum", "minimum", "rate", "regen", "recovery", "loss", "cost", "drain", "duration", "delay", "cap", "speed", "multiplier", "mult", "percent" },
@@ -414,7 +416,7 @@ local function enforceEnergy()
 end
 
 -- Movement shaping: only while already rolling.
-local function applyTargetSpeed(wanted)
+local function applyTargetSpeed(wanted, smooth, maxStep)
 	local _, _, rootPart = getCharacter()
 	if not rootPart then return end
 	local velocity = rootPart.AssemblyLinearVelocity
@@ -426,7 +428,8 @@ local function applyTargetSpeed(wanted)
 	if speed >= wanted then return end
 
 	local direction = horizontal / speed
-	local delta = (wanted - speed) * CONFIG.BoostSmooth
+	local delta = (wanted - speed) * (smooth or CONFIG.BoostSmooth)
+	if maxStep and delta > maxStep then delta = maxStep end
 	rootPart.AssemblyLinearVelocity = Vector3.new(
 		velocity.X + direction.X * delta,
 		velocity.Y,
@@ -504,27 +507,38 @@ local function findSprintButton()
 	return nil
 end
 
--- Sprint: key hold, mobile touch button tap, and a speed assist if none land.
+-- Sprint: key hold, one mobile touch-button tap, then a fixed-target speed assist.
+-- The sprint button on mobile is a toggle, so it is tapped once per session;
+-- re-tapping it is what made speed jump down and up.
+local function resetSprintAssist()
+	State.SprintAssist = false
+	State.SprintTapped = false
+	State.SprintTarget = 0
+	State.SprintWatchStart = 0
+	State.Diagnostics.sprintAssist = false
+end
+
 local function tapSprintButton()
-	local now = os.clock()
-	if now - State.LastSprintTap < CONFIG.SprintTapInterval then return end
-	State.LastSprintTap = now
+	if State.SprintTapped then return end
 	local button = findSprintButton()
 	if not button then return end
+	State.SprintTapped = true
 	pcall(activateButton, button)
 end
 
 local function updateSprint(rolling, speed)
 	if not Features.AutoSprint then
 		releaseKey(KEY.Sprint)
-		State.SprintAssist = false
-		State.SprintWatchStart = 0
+		resetSprintAssist()
 		return
 	end
 
 	if not rolling then
 		releaseKey(KEY.Sprint)
 		State.SprintWatchStart = 0
+		if State.SprintAssist then
+			applyTargetSpeed(State.SprintTarget, CONFIG.SprintAssistSmooth, CONFIG.SprintAssistMaxStep)
+		end
 		return
 	end
 
@@ -537,7 +551,7 @@ local function updateSprint(rolling, speed)
 	end
 
 	if not State.SprintAssist and now - State.SprintWatchStart >= CONFIG.SprintDetectWindow then
-		local baseline = State.PedalSpeed
+		local baseline = State.PedalPeak
 		if baseline > CONFIG.SprintSpeedMin and speed <= baseline * CONFIG.SprintDetectRatio then
 			State.SprintAssist = true
 			State.Diagnostics.sprintAssist = true
@@ -545,8 +559,14 @@ local function updateSprint(rolling, speed)
 		end
 	end
 
-	if State.SprintAssist and State.PedalSpeed > CONFIG.SprintSpeedMin then
-		applyTargetSpeed(State.PedalSpeed * CONFIG.SprintAssistMultiplier)
+	if State.SprintAssist then
+		-- Target is a floor that only ever rises, so a game-side slowdown
+		-- cannot drag the target down with it.
+		local candidate = State.PedalPeak * CONFIG.SprintAssistMultiplier
+		if candidate > State.SprintTarget then State.SprintTarget = candidate end
+		if State.SprintTarget > CONFIG.SprintSpeedMin then
+			applyTargetSpeed(State.SprintTarget, CONFIG.SprintAssistSmooth, CONFIG.SprintAssistMaxStep)
+		end
 	end
 end
 
@@ -738,8 +758,7 @@ createElement(ridingTab, "CreateToggle", {
 		Features.AutoSprint = enabled
 		if not enabled then
 			releaseKey(KEY.Sprint)
-			State.SprintAssist = false
-			State.SprintWatchStart = 0
+			resetSprintAssist()
 		end
 	end,
 }, {
@@ -750,8 +769,7 @@ createElement(ridingTab, "CreateToggle", {
 		Features.AutoSprint = enabled
 		if not enabled then
 			releaseKey(KEY.Sprint)
-			State.SprintAssist = false
-			State.SprintWatchStart = 0
+			resetSprintAssist()
 		end
 	end,
 })
@@ -889,7 +907,7 @@ createElement(miscTab, "CreateButton", {
 			kinds[entry.Kind] = (kinds[entry.Kind] or 0) + 1
 		end
 		local button = findSprintButton()
-		log(("targets=%d (attr=%d value=%d field=%d) getgc=%s sprintButton=%s assist=%s pedal=%.1f"):format(
+		log(("targets=%d (attr=%d value=%d field=%d) getgc=%s sprintButton=%s assist=%s tapped=%s peak=%.1f target=%.1f"):format(
 			#State.EnergyTargets,
 			kinds.Attribute or 0,
 			kinds.ValueBase or 0,
@@ -897,7 +915,9 @@ createElement(miscTab, "CreateButton", {
 			tostring(type(getgc) == "function"),
 			button and button.Name or "none",
 			tostring(State.SprintAssist),
-			State.PedalSpeed
+			tostring(State.SprintTapped),
+			State.PedalPeak,
+			State.SprintTarget
 		))
 		for index, entry in ipairs(State.EnergyTargets) do
 			if index > 12 then break end
@@ -957,9 +977,10 @@ local function heartbeat()
 		enforceEnergy()
 	end
 
-	if rolling and not Features.AutoSprint then
-		if speed > State.PedalSpeed then State.PedalSpeed = speed end
-		State.PedalSpeed = State.PedalSpeed * 0.998
+	-- Pedal baseline: highest speed seen while neither sprint nor boost is active.
+	-- It never decays inside a ride, so it cannot be dragged down by a slow patch.
+	if rolling and not Features.AutoSprint and Features.SpeedMultiplier <= 1 then
+		if speed > State.PedalPeak then State.PedalPeak = speed end
 	end
 
 	updateSprint(rolling, speed)
@@ -1022,9 +1043,8 @@ task.spawn(function()
 	local player = playersService.LocalPlayer or playersService:GetPropertyChangedSignal("LocalPlayer"):Wait()
 	waitForChild(player, "PlayerGui", 10)
 	player.CharacterAdded:Connect(function()
-		State.PedalSpeed = 0
-		State.SprintAssist = false
-		State.SprintWatchStart = 0
+		State.PedalPeak = 0
+		resetSprintAssist()
 		State.SprintButton = nil
 		State.EnergyTargets = {}
 		task.wait(1.5)
