@@ -30,6 +30,7 @@ local State = {
 	BodyCacheAt = 0,
 	LastReportSpeed = 0,
 	LastReportAt = 0,
+	LastEspRefresh = 0,
 	LastFrameAt = 0,
 	FrameGapMax = 0,
 	FrameCostAvg = 0,
@@ -42,6 +43,7 @@ local State = {
 	LastGcScan = 0,
 	SprintButton = nil,
 	SprintButtonScanAt = 0,
+	Connections = {},
 	Diagnostics = { energyTargets = 0, sprintAssist = false },
 }
 
@@ -73,6 +75,7 @@ local CONFIG = {
 	BodyScanRadius = 40,
 	ReportInterval = 1.5,
 	ButtonScanInterval = 0.6,
+	EspInterval = 0.5,
 	FrameBudget = 0.0025,
 	GapWarn = 0.15,
 	EspColor = Color3.fromRGB(120, 220, 255),
@@ -124,6 +127,21 @@ end
 
 local function log(message)
 	print(("[Velo] %s"):format(tostring(message)))
+end
+
+-- Forward declarations so the Destroy button can call shutdown before the
+-- later helpers exist.
+local clearEspRef, releaseAllKeysRef
+
+local function shutdown()
+	State.Connected = false
+	for _, connection in ipairs(State.Connections) do
+		pcall(function() connection:Disconnect() end)
+	end
+	State.Connections = {}
+	if releaseAllKeysRef then releaseAllKeysRef() end
+	if clearEspRef then clearEspRef() end
+	_G.VeloHubLoaded = false
 end
 
 local function waitForChild(parent, name, timeout)
@@ -335,6 +353,7 @@ local function releaseAllKeys()
 		releaseKey(keyCode)
 	end
 end
+releaseAllKeysRef = releaseAllKeys
 
 local function containsKeyword(text, keywords)
 	local lowered = string.lower(tostring(text or ""))
@@ -637,9 +656,10 @@ local function applyBoost(multiplier)
 		-- first frame after toggling on: this speed is still the un-boosted one
 		baseline = speed
 		State.BaseSpeed = speed
-	elseif speed > baseline then
-		-- the baseline may only rise: a game-side slowdown must never be able
-		-- to drag the multiplier target down with it
+	elseif speed > baseline and (os.clock() - State.LastAssistAt) > CONFIG.BaseSpeedHold then
+		-- the baseline may only rise, and only from a speed the script did not
+		-- produce itself: a game-side slowdown can never drag the target down,
+		-- and the boost cannot inflate its own baseline to the cap
 		baseline = baseline + (speed - baseline) * CONFIG.BaseSpeedAlpha
 		State.BaseSpeed = baseline
 	end
@@ -798,8 +818,13 @@ local function clearEsp()
 	end
 	State.EspMarkers = {}
 end
+clearEspRef = clearEsp
 
 local function refreshEsp()
+	local now = os.clock()
+	if now - State.LastEspRefresh < CONFIG.EspInterval then return end
+	State.LastEspRefresh = now
+
 	local active = {}
 	for _, player in ipairs(playersService:GetPlayers()) do
 		if player ~= playersService.LocalPlayer and player.Character then
@@ -1140,6 +1165,39 @@ createElement(miscTab, "CreateButton", {
 			body and tostring(body:GetFullName()) or "none",
 			currentSpeed()
 		))
+		-- nearby candidates, so we can see what the spatial scan could pick
+		local character, humanoid = getCharacter()
+		local anchor = character and (character.PrimaryPart or character:FindFirstChild("HumanoidRootPart"))
+		local origin = anchor and anchor.Position or nil
+		if origin then
+			local params = nil
+			if OverlapParams ~= nil then
+				local okParams, created = pcall(function() return OverlapParams.new() end)
+				if okParams then params = created end
+			end
+			local okParts, parts = pcall(function()
+				if params then
+					return workspaceService:GetPartBoundsInRadius(origin, CONFIG.BodyScanRadius, params)
+				end
+				return workspaceService:GetPartBoundsInRadius(origin, CONFIG.BodyScanRadius)
+			end)
+			if okParts and type(parts) == "table" then
+				local shown = 0
+				for _, part in ipairs(parts) do
+					if isPartUsable(part) then
+						local seater = nil
+						local okSeat = pcall(function() return part:FindFirstChild("SeatWeld") end)
+						log(("  part %s vel=%.1f seat=%s"):format(
+							tostring(part:GetFullName()),
+							partSpeed(part),
+							tostring(humanoid and humanoid.SeatPart == part)
+						))
+						shown = shown + 1
+						if shown >= 8 then break end
+					end
+				end
+			end
+		end
 		log(("targets=%d (attr=%d value=%d field=%d) getgc=%s sprintButton=%s assist=%s tapped=%s peak=%.1f target=%.1f"):format(
 			#State.EnergyTargets,
 			kinds.Attribute or 0,
@@ -1176,19 +1234,13 @@ createElement(miscTab, "CreateButton", {
 createElement(miscTab, "CreateButton", {
 	Name = "Destroy Hub",
 	Callback = function()
-		State.Connected = false
-		releaseAllKeys()
-		clearEsp()
-		_G.VeloHubLoaded = false
+		shutdown()
 		pcall(function() Rayfield:Destroy() end)
 	end,
 }, {
 	name = "Destroy Hub",
 	callback = function()
-		State.Connected = false
-		releaseAllKeys()
-		clearEsp()
-		_G.VeloHubLoaded = false
+		shutdown()
 		pcall(function() Rayfield:Destroy() end)
 	end,
 })
@@ -1341,10 +1393,10 @@ task.spawn(function()
 	end)
 end)
 
-runService.Heartbeat:Connect(function()
+table.insert(State.Connections, runService.Heartbeat:Connect(function()
 	local ok, err = xpcall(heartbeat, debug.traceback)
 	if not ok then log(err) end
-end)
+end))
 
 task.spawn(function()
 	local ok, err = xpcall(maintainLoop, debug.traceback)

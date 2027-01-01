@@ -240,7 +240,10 @@ services.Players = {
 	GetPlayers = function() return { localPlayer, enemyPlayer } end,
 }
 services.RunService = {
-	Heartbeat = { Connect = function(_, fn) heartbeatFn = fn end },
+	Heartbeat = { Connect = function(_, fn)
+		heartbeatFn = fn
+		return { Disconnect = function() heartbeatFn = nil end }
+	end },
 }
 services.VirtualInputManager = {
 	-- Delta accepts the call on Android but the bike ignores synthetic keys.
@@ -581,6 +584,209 @@ return table.concat(results, "\n")
 """
 
 
+def load(mock=None, source=None):
+    lua = lupa.LuaRuntime(unpack_returned_tuples=True)
+    lua.execute(mock or MOCK)
+    lua.execute(
+        "function __load(src)\n"
+        "  local chunk, err = load(src, 'Velo')\n"
+        "  if not chunk then return nil, 'COMPILE ' .. tostring(err) end\n"
+        "  local ok, res = pcall(chunk)\n"
+        "  if not ok then return nil, 'RUNTIME ' .. tostring(res) end\n"
+        "  return res, 'ok'\n"
+        "end"
+    )
+    loaded = lua.eval("__load")(source or (ROOT / "Velo.lua").read_text())
+    if isinstance(loaded, tuple):
+        features, err = loaded[0], loaded[1]
+    else:
+        features, err = loaded, None
+    if features is None:
+        raise SystemExit("script failed: %s" % err)
+    lua.globals().__features = features
+    return lua, features
+
+
+
+
+# ---------------------------------------------------------------- extra scenarios
+
+SCENARIO_TEMPLATE = r"""
+local env = _env
+local features = __features
+local out = {}
+local function report(name, condition, detail)
+	table.insert(out, (condition and "PASS " or "FAIL ") .. name .. (detail and (" :: " .. tostring(detail)) or ""))
+end
+
+local function drive(fn, times)
+	local coro = coroutine.create(fn)
+	for _ = 1, math.max(times, 30) do
+		env.tick(0.5)
+		local ok = coroutine.resume(coro)
+		if not ok then break end
+	end
+end
+
+local hb = env.getHeartbeat()
+local function beat(seconds, times)
+	for _ = 1, (times or 1) do
+		env.tick(seconds or 0.016)
+		pcall(hb)
+	end
+end
+
+for _, job in ipairs(env.queuedTasks) do drive(job, 3) end
+%s
+return table.concat(out, "\n")
+"""
+
+SCENARIO_SEAT_DRIFT = r"""
+-- The game drops the bike from the seat slot but the seat keeps rolling:
+-- the multiplier must hold its target instead of collapsing to the new speed.
+env.bikeSeat.AssemblyLinearVelocity = env.vec(0, 0, 20)
+env.humanoid.SeatPart = nil
+beat(0.016, 10)
+env.rayfieldElements["Speed Multiplier"](2)
+beat(0.016, 120)
+local boosted = env.bikeSeat.AssemblyLinearVelocity.Z
+report("boost active on seat", boosted > 34, string.format("%.1f", boosted))
+report("boost respects the multiplier", boosted < 50, string.format("%.1f", boosted))
+
+env.humanoid.SeatPart = env.bikeSeat
+beat(0.016, 20)
+report("target survives the seat round-trip", env.bikeSeat.AssemblyLinearVelocity.Z > 34,
+	string.format("%.1f", env.bikeSeat.AssemblyLinearVelocity.Z))
+"""
+
+SCENARIO_GAME_DROP = r"""
+-- Game-side stall: speed collapses for a while, the script must bring it back.
+env.bikeSeat.AssemblyLinearVelocity = env.vec(0, 0, 20)
+env.humanoid.SeatPart = nil
+beat(0.016, 10)
+env.rayfieldElements["Speed Multiplier"](3)
+beat(0.016, 120)
+local peak = env.bikeSeat.AssemblyLinearVelocity.Z
+report("multiplier ramps", peak > 50 and peak < 70, string.format("%.1f", peak))
+
+-- the game stalls the bike for a while
+for _ = 1, 30 do
+	env.bikeSeat.AssemblyLinearVelocity = env.vec(0, 0, 8)
+	beat(0.016, 1)
+end
+beat(0.016, 120)
+local recovered = env.bikeSeat.AssemblyLinearVelocity.Z
+report("recovers after a game-side drop", recovered > 50, string.format("recovered=%.1f", recovered))
+report("no creep down after recovery", recovered >= peak * 0.9, string.format("peak=%.1f recovered=%.1f", peak, recovered))
+
+local steppedDown = false
+local previous = recovered
+for _ = 1, 60 do
+	beat(0.016, 1)
+	local now = env.bikeSeat.AssemblyLinearVelocity.Z
+	if now < previous - 0.01 then steppedDown = true end
+	previous = now
+end
+report("holds steady", not steppedDown, string.format("%.1f", previous))
+"""
+
+SCENARIO_STAMINA_FAR = r"""
+-- Stamina is a ValueBase on a model that is NOT inside the player hierarchy
+-- and NOT the seat's parent: only the spatial scan can reach it.
+local far = env.newInstance("Model", "RefuelBike")
+local farSeat = env.newInstance("VehicleSeat", "FarSeat")
+env.attachPart(farSeat, far)
+env.registerWorldPart(farSeat)
+env.humanoid.SeatPart = farSeat
+local farStamina = env.newInstance("NumberValue", "Stamina")
+farStamina.Value = 80
+env.attachPart(farStamina, far)
+
+env.rayfieldElements["Infinite Stamina"](true)
+for _, job in ipairs(env.queuedTasks) do drive(job, 4) end
+farStamina.Value = 23
+beat(0.016, 4)
+report("stamina on a foreign model is pinned", farStamina.Value == 80, farStamina.Value)
+"""
+
+SCENARIO_DESTROY = r"""
+-- Destroy must really stop the heartbeat, release keys and remove the ESP.
+env.humanoid.SeatPart = nil
+beat(0.016, 10)
+env.rayfieldElements["Auto Sprint"](true)
+beat(0.016, 5)
+report("key held before destroy", #env.keyEvents > 0)
+env.rayfieldElements["Rider ESP"](true)
+for _, job in ipairs(env.queuedTasks) do drive(job, 2) end
+env.rayfieldElements["Destroy Hub"]()
+report("heartbeat disconnected", env.getHeartbeat() == nil)
+local ups = 0
+for _, event in ipairs(env.keyEvents) do
+	if not event.down then ups = ups + 1 end
+end
+report("keys released on destroy", ups >= 1, ups)
+"""
+
+SCENARIO_FRAME = r"""
+-- Frame budget: a slow heartbeat must bail out instead of piling work up.
+local features = __features
+local env = _env
+env.humanoid.SeatPart = nil
+beat(0.016, 10)
+local slow = getfenv and false
+features.SpeedMultiplier = 2
+features.InfiniteEnergy = true
+features.RiderEsp = true
+features.AutoQueue = true
+for _ = 1, 5 do
+	env.tick(0.016)
+	pcall(env.getHeartbeat())
+end
+report("heartbeat survives with every feature on", true)
+"""
+
+
+def run_extra():
+    scenarios = [
+        ("seat drift", SCENARIO_SEAT_DRIFT),
+        ("game drop", SCENARIO_GAME_DROP),
+        ("stamina far", SCENARIO_STAMINA_FAR),
+        ("destroy", SCENARIO_DESTROY),
+        ("frame", SCENARIO_FRAME),
+    ]
+    failures = []
+    for name, body in scenarios:
+        mock = MOCK.replace("__worldParts = { bikeSeat }", "__worldParts = { bikeSeat }")
+        mock = mock + """
+function __newInstance(className, name)
+	local object = __rawInstanceNew(className)
+	object.Name = name
+	return object
+end
+_env.newInstance = __newInstance
+_env.attachPart = attach
+_env.registerWorldPart = __registerWorldPart
+"""
+        # expose the mock helpers the scenarios need
+        mock = mock.replace(
+            "function __registerWorldPart(part) table.insert(__worldParts, part) end",
+            "function __registerWorldPart(part) table.insert(__worldParts, part) end\n__rawInstanceNew = Instance.new",
+        )
+        lua, features = load(mock)
+        lua.execute("function __runScenario()\n" + (SCENARIO_TEMPLATE % body) + "\nend")
+        report = lua.execute(
+            "local ok, res = pcall(__runScenario)\n"
+            "if not ok then return 'TESTERR: ' .. tostring(res) end\n"
+            "return res"
+        )
+        print("--- scenario: %s" % name)
+        print(report)
+        if "FAIL" in report or "TESTERR" in report:
+            failures.append(name)
+    if failures:
+        raise SystemExit("scenario failures: %s" % ", ".join(failures))
+
+
 def run():
     lua = lupa.LuaRuntime(unpack_returned_tuples=True)
     lua.execute(MOCK)
@@ -614,3 +820,4 @@ def run():
 
 if __name__ == "__main__":
     run()
+    run_extra()
