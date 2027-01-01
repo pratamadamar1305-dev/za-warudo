@@ -97,6 +97,7 @@ local classParents = {
 	ObjectValue = "ValueBase",
 	Part = "BasePart",
 	VehicleSeat = "BasePart",
+	Part = "BasePart",
 }
 methods.IsA = function(self, className)
 	local class = self.ClassName
@@ -317,6 +318,15 @@ function getgc(includeTables)
 	return gcTables
 end
 
+-- Roblox returns "Vector3" from type() for vectors; the mock must match.
+local rawType = type
+type = function(value)
+	if rawType(value) == "table" and getmetatable(value) == VecMethods then
+		return "Vector3"
+	end
+	return rawType(value)
+end
+
 xpcall = function(fn, handler)
 	local ok, err = pcall(fn)
 	if not ok then return false, tostring(err) end
@@ -338,8 +348,10 @@ _env = {
 	queueButton = queueButton,
 	sprintButton = sprintButton,
 	bikeModel = bikeModel,
+	bikeSeat = bikeSeat,
 	staminaValue = staminaValue,
 	enemyPlayer = enemyPlayer,
+	vec = Vec.new,
 	rayfieldCalls = rayfieldCalls,
 	rayfieldElements = rayfieldElements,
 	gcTables = gcTables,
@@ -428,16 +440,52 @@ for _, job in ipairs(env.queuedTasks) do drive(job, 6) end
 beat(0.016, 2)
 check("gc boost clamped to max", env.gcTables[2].Boost == 400 or env.gcTables[2].Boost == 0, env.gcTables[2].Boost)
 
+-- 1b. Speed Multiplier has to move the bike, not the rider.
+-- The rider part is parked; only the seat moves, like Velo on Android.
+env.rootPart.AssemblyLinearVelocity = env.vec(0, 0, 0)
+env.bikeSeat.AssemblyLinearVelocity = env.vec(0, 0, 20)
+beat(0.016, 6)
+check("body part is the seat", env.bikeSeat.AssemblyLinearVelocity.Z >= 20, env.bikeSeat.AssemblyLinearVelocity.Z)
+fire("Speed Multiplier", 2)
+beat(0.016, 20)
+check("speed multiplier moves the bike", env.bikeSeat.AssemblyLinearVelocity.Z > 26,
+	string.format("%.1f", env.bikeSeat.AssemblyLinearVelocity.Z))
+check("rider part untouched", env.rootPart.AssemblyLinearVelocity.Z == 0, env.rootPart.AssemblyLinearVelocity.Z)
+
+-- a single slow frame must not drag the multiplier target down
+fire("Speed Multiplier", 1)
+env.bikeSeat.AssemblyLinearVelocity = env.vec(0, 0, 20)
+beat(0.016, 40)
+local base = env.bikeSeat.AssemblyLinearVelocity.Z
+fire("Speed Multiplier", 4)
+beat(0.016, 80)
+check("multiplier reaches 4x baseline", env.bikeSeat.AssemblyLinearVelocity.Z > base * 3.4,
+	string.format("%.1f -> %.1f", base, env.bikeSeat.AssemblyLinearVelocity.Z))
+fire("Speed Multiplier", 1)
+beat(0.016, 40)
+
+-- back to an unseated rider so the sprint tests drive the character body
+env.humanoid.SeatPart = nil
+env.bikeSeat.Parent = nil
+env.bikeSeat.AssemblyLinearVelocity = env.vec(0, 0, 0)
+env.rootPart.AssemblyLinearVelocity = env.vec(0, 0, 20)
+
 -- 2. Auto Sprint on Android: baseline pedal speed, then the assist should kick in.
+-- Let the baseline be measured first (neither sprint nor boost active).
+beat(0.016, 20)
+
+local function sprintTaps()
+	local total = 0
+	for _, signal in ipairs(firesignal.signals) do
+		if signal and signal.owner == env.sprintButton then total = total + 1 end
+	end
+	return total
+end
+
 fire("Auto Sprint", true)
 beat(0.016, 5)
 check("sprint key held", countKey(true, "KeyCode.LeftShift") == 1, countKey(true, "KeyCode.LeftShift"))
-
-local sprintFired = 0
-for _, signal in ipairs(firesignal.signals) do
-	if signal and signal.owner == env.sprintButton then sprintFired = sprintFired + 1 end
-end
-check("sprint button tapped", sprintFired >= 1, sprintFired)
+check("sprint button tapped", sprintTaps() == 1, sprintTaps())
 
 local beforeSpeed = env.rootPart.AssemblyLinearVelocity.Z
 beat(0.25, 8)
@@ -449,9 +497,35 @@ beat(0.05, 20)
 local settled = env.rootPart.AssemblyLinearVelocity.Z
 check("sprint assist sustained", settled > 20 * 1.2, string.format("%.1f", settled))
 
+-- The button is a toggle: it must not be tapped again while sprinting.
+check("sprint button not re-tapped", sprintTaps() == 1, sprintTaps())
+
+-- Worst case: the game drops the speed hard once (stamina empty, bump, wall).
+-- The assist target is a floor that only rises, so speed must climb back and
+-- never step down again on its own.
+env.rootPart.AssemblyLinearVelocity = env.vec(0, 0, 9)
+local lowestAfterRecovery = math.huge
+local recovered = false
+local previous = 9
+local steppedDown = false
+for _ = 1, 120 do
+	beat(0.016, 1)
+	local now = env.rootPart.AssemblyLinearVelocity.Z
+	if now > 20 * 1.2 then recovered = true end
+	if recovered then
+		if now < lowestAfterRecovery then lowestAfterRecovery = now end
+		if now < previous - 0.001 then steppedDown = true end
+	end
+	previous = now
+end
+check("recovers after a speed dip", recovered and env.rootPart.AssemblyLinearVelocity.Z > 20 * 1.2,
+	string.format("min=%.1f end=%.1f", lowestAfterRecovery, env.rootPart.AssemblyLinearVelocity.Z))
+check("no step back down after recovery", not steppedDown,
+	string.format("lowest after recovery=%.1f", lowestAfterRecovery))
+
 -- 3. Turning Auto Sprint off releases the key and stops the assist.
 fire("Auto Sprint", false)
-env.rootPart.AssemblyLinearVelocity = Vector3.new(0, 0, 20)
+env.rootPart.AssemblyLinearVelocity = env.vec(0, 0, 20)
 beat(0.016, 3)
 check("sprint key released", countKey(false, "KeyCode.LeftShift") >= 1, countKey(false, "KeyCode.LeftShift"))
 check("speed back to baseline", math.abs(env.rootPart.AssemblyLinearVelocity.Z - 20) < 0.001, env.rootPart.AssemblyLinearVelocity.Z)
@@ -475,7 +549,7 @@ fire("Infinite Stamina", false)
 fire("Speed Multiplier", 1)
 fire("Auto Tuck", false)
 fire("Auto Wheelie", false)
-env.rootPart.AssemblyLinearVelocity = Vector3.new(0, 0, 20)
+env.rootPart.AssemblyLinearVelocity = env.vec(0, 0, 20)
 beat(0.016, 3)
 check("tuck key released", countKey(false, "KeyCode.C") >= 1)
 check("wheelie key released", countKey(false, "KeyCode.Z") >= 1)
